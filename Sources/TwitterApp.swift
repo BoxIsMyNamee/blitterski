@@ -302,8 +302,7 @@ struct FeedPage: View {
     private func row(_ p: Post, lastID: String?) -> some View {
         VStack(spacing: 0) {
             SwipeRow(liked: p.liked,
-                     onLike: { Task { await store.toggleLike(p) } },
-                     onReply: { open(PostRoute(postID: p.id, focusReply: true)) }) {
+                     onLike: { Task { await store.toggleLike(p) } }) {
                 PostRow(post: p,
                         onOpen: { open(PostRoute(postID: p.id, focusReply: false)) },
                         onReply: { open(PostRoute(postID: p.id, focusReply: true)) })

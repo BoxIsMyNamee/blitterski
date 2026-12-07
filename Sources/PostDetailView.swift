@@ -34,8 +34,7 @@ struct PostDetailView: View {
                 if !parents.isEmpty {
                     ForEach(parents) { p in
                         SwipeRow(liked: p.liked,
-                                 onLike: { Task { await store.toggleLike(p) } },
-                                 onReply: { openPost(PostRoute(postID: p.id, focusReply: true)) }) {
+                                 onLike: { Task { await store.toggleLike(p) } }) {
                             VStack(alignment: .leading, spacing: 0) {
                                 PostRow(post: p,
                                         onOpen: { openPost(PostRoute(postID: p.id, focusReply: false)) },
@@ -94,8 +93,7 @@ struct PostDetailView: View {
 
                 ForEach(replies.posts) { r in
                     SwipeRow(liked: r.liked,
-                             onLike: { Task { await store.toggleLike(r) } },
-                             onReply: { openPost(PostRoute(postID: r.id, focusReply: true)) }) {
+                             onLike: { Task { await store.toggleLike(r) } }) {
                         PostRow(post: r,
                                 onOpen: { openPost(PostRoute(postID: r.id, focusReply: false)) },
                                 onReply: { openPost(PostRoute(postID: r.id, focusReply: true)) })

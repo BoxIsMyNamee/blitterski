@@ -163,11 +163,16 @@ enum XTimelineParser {
             let type = m["type"] as? String
             if type == "video" || type == "animated_gif" {
                 let variants = (dig(m, ["video_info", "variants"]) as? [[String: Any]]) ?? []
-                let best = variants
-                    .filter { ($0["content_type"] as? String) == "video/mp4" }
+                let mp4Variants = variants.filter { ($0["content_type"] as? String) == "video/mp4" }
+                let bestMP4 = mp4Variants
                     .max { ($0["bitrate"] as? Int ?? 0) < ($1["bitrate"] as? Int ?? 0) }
-                let fallback = variants.first { ($0["content_type"] as? String) == "application/x-mpegURL" }
-                if let u = ((best ?? fallback)?["url"] as? String).flatMap(URL.init(string:)) {
+                let mp4URL = (bestMP4?["url"] as? String).flatMap(URL.init(string:))
+                let hlsURL = (variants.first { ($0["content_type"] as? String) == "application/x-mpegURL" }?["url"] as? String)
+                    .flatMap(URL.init(string:))
+                let isGif = type == "animated_gif"
+                // Prefer adaptive HLS for videos (fast startup on cellular/Wi-Fi); keep MP4 for saving & fallback.
+                let playURL = isGif ? (mp4URL ?? hlsURL) : (hlsURL ?? mp4URL)
+                if let u = playURL {
                     var ratio: CGFloat? = nil
                     if let ar = dig(m, ["video_info", "aspect_ratio"]) as? [NSNumber], ar.count == 2, ar[1].doubleValue > 0 {
                         ratio = CGFloat(ar[0].doubleValue / ar[1].doubleValue)
@@ -177,8 +182,9 @@ enum XTimelineParser {
                     }
                     videos.append(PostVideo(url: u,
                                             poster: (m["media_url_https"] as? String).flatMap(URL.init(string:)),
-                                            gif: type == "animated_gif",
-                                            aspectRatio: ratio))
+                                            gif: isGif,
+                                            aspectRatio: ratio,
+                                            downloadURL: mp4URL))
                     continue
                 }
             }

@@ -57,7 +57,14 @@ struct PostVideo: Hashable, Identifiable, Codable {
     let poster: URL?
     var gif = false
     var aspectRatio: CGFloat? = nil
+    var downloadURL: URL? = nil
     var id: URL { url }
-    /// Plain files can be saved to Photos; HLS playlists can't.
-    var savable: Bool { url.pathExtension.lowercased() == "mp4" }
+    /// Plain mp4 URL that can be saved to Photos (either `downloadURL` or `url` itself).
+    var saveURL: URL? {
+        if let d = downloadURL, d.pathExtension.lowercased() == "mp4" { return d }
+        if url.pathExtension.lowercased() == "mp4" { return url }
+        return nil
+    }
+    /// Plain files can be saved to Photos; HLS-only playlists can't.
+    var savable: Bool { saveURL != nil }
 }

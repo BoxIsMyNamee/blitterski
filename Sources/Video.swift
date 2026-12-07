@@ -26,7 +26,7 @@ final class VideoPrefs: ObservableObject {
     }
 }
 
-/// Coordinates active video playback across the app so at most one inline video decodes at a time,
+/// Coordinates active video playback across the app so hardware decoders aren't exhausted,
 /// inline videos pause immediately when the full-screen viewer opens, and playback pauses in background.
 @MainActor
 final class VideoCoordinator: ObservableObject {
@@ -34,10 +34,11 @@ final class VideoCoordinator: ObservableObject {
 
     @Published var fullScreenOpen = false
     @Published var appActive = true
-    @Published private(set) var activeInlineID: UUID?
+    @Published private(set) var activeInlineIDs: Set<UUID> = []
 
     private var visibleInlineIDs: [UUID] = []
     private var observers: [NSObjectProtocol] = []
+    private var bag = Set<AnyCancellable>()
 
     init() {
         let nc = NotificationCenter.default
@@ -47,24 +48,36 @@ final class VideoCoordinator: ObservableObject {
         observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.appActive = true }
         })
+        VideoPrefs.shared.$muted
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.recomputeActive() }
+            .store(in: &bag)
     }
 
     func registerInline(_ id: UUID) {
         visibleInlineIDs.removeAll { $0 == id }
         visibleInlineIDs.append(id)
-        activeInlineID = visibleInlineIDs.last
+        recomputeActive()
     }
 
     func unregisterInline(_ id: UUID) {
         visibleInlineIDs.removeAll { $0 == id }
-        activeInlineID = visibleInlineIDs.last
+        recomputeActive()
+    }
+
+    private func recomputeActive() {
+        // When unmuted, only the latest visible video plays audio; when muted, allow up to 2 so
+        // LazyVStack prefetching the next row doesn't freeze the video currently on screen.
+        let limit = VideoPrefs.shared.muted ? 2 : 1
+        activeInlineIDs = Set(visibleInlineIDs.suffix(limit))
     }
 }
 
 /// Manages one `AVPlayer` instance with buffering/failure observation, smooth looping,
-/// stall recovery, optional timeline tracking, and deterministic resource teardown.
+/// stall recovery, automatic fallback URL on failure/timeout, and deterministic teardown.
 final class VideoPlayerModel: ObservableObject {
-    let url: URL
+    let primaryURL: URL
+    let fallbackURL: URL?
     let inline: Bool
     let player = AVPlayer()
 
@@ -72,23 +85,28 @@ final class VideoPlayerModel: ObservableObject {
     @Published var isBuffering = true
     @Published var isReady = false
     @Published var failed = false
+    @Published var errorMessage: String?
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
     @Published var naturalRatio: CGFloat?
 
     var isScrubbing = false
+    private var activeURL: URL
+    private var triedFallback = false
     private var userPaused = false
     private var bag = Set<AnyCancellable>()
     private var itemBag = Set<AnyCancellable>()
     private var itemObservers: [NSObjectProtocol] = []
     private var timeObserver: Any?
+    private var loadWatchdog: DispatchWorkItem?
 
-    init(url: URL, inline: Bool, trackProgress: Bool = false) {
-        self.url = url
+    init(url: URL, fallbackURL: URL? = nil, inline: Bool, trackProgress: Bool = false) {
+        self.primaryURL = url
+        self.fallbackURL = (fallbackURL != url) ? fallbackURL : nil
+        self.activeURL = url
         self.inline = inline
 
         player.actionAtItemEnd = .none
-        player.automaticallyWaitsToMinimizeStalling = true
         player.preventsDisplaySleepDuringVideoPlayback = !inline
         player.isMuted = VideoPrefs.shared.muted
 
@@ -103,9 +121,11 @@ final class VideoPlayerModel: ObservableObject {
                 guard let self else { return }
                 switch status {
                 case .playing:
+                    self.loadWatchdog?.cancel()
                     self.isPlaying = true
                     self.isBuffering = false
                     self.isReady = true
+                    self.failed = false
                 case .waitingToPlayAtSpecifiedRate:
                     self.isPlaying = false
                     self.isBuffering = !self.failed
@@ -130,23 +150,43 @@ final class VideoPlayerModel: ObservableObject {
             }
         }
 
-        loadItem()
+        loadItem(url: url)
     }
 
     private func clearItemObservers() {
+        loadWatchdog?.cancel()
+        loadWatchdog = nil
         for o in itemObservers { NotificationCenter.default.removeObserver(o) }
         itemObservers.removeAll()
         itemBag.removeAll()
     }
 
-    private func loadItem() {
+    private var isHLS: Bool {
+        let ext = activeURL.pathExtension.lowercased()
+        return ext == "m3u8" || activeURL.absoluteString.lowercased().contains(".m3u8")
+    }
+
+    private func startPlayback() {
+        guard !userPaused else { return }
+        if isHLS {
+            player.play()
+        } else {
+            player.playImmediately(atRate: 1.0)
+        }
+    }
+
+    private func loadItem(url: URL) {
         clearItemObservers()
+        activeURL = url
         failed = false
+        errorMessage = nil
         isBuffering = true
         isReady = false
 
+        // For progressive MP4s, don't stall waiting for a large buffer; for HLS, let AVPlayer adapt.
+        player.automaticallyWaitsToMinimizeStalling = isHLS
+
         let item = AVPlayerItem(url: url)
-        item.preferredForwardBufferDuration = inline ? 3.0 : 10.0
 
         item.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
@@ -154,15 +194,14 @@ final class VideoPlayerModel: ObservableObject {
                 guard let self else { return }
                 switch status {
                 case .readyToPlay:
+                    self.loadWatchdog?.cancel()
                     self.failed = false
                     self.isReady = true
                     let d = item.duration.seconds
                     if d.isFinite && d > 0 { self.duration = d }
-                    if !self.userPaused { self.player.play() }
+                    self.startPlayback()
                 case .failed:
-                    self.failed = true
-                    self.isBuffering = false
-                    self.isPlaying = false
+                    self.handleLoadFailure(item.error?.localizedDescription)
                 default:
                     break
                 }
@@ -182,33 +221,54 @@ final class VideoPlayerModel: ObservableObject {
         itemObservers.append(nc.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-                guard let self, !self.userPaused else { return }
-                self.player.play()
+                self?.startPlayback()
             }
         })
-        itemObservers.append(nc.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            self?.failed = true
-            self?.isBuffering = false
-            self?.isPlaying = false
+        itemObservers.append(nc.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
+            let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            self?.handleLoadFailure(err?.localizedDescription)
         })
         itemObservers.append(nc.addObserver(forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main) { [weak self] _ in
             guard let self, !self.userPaused else { return }
             self.isBuffering = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                 guard let self, !self.userPaused, !self.failed else { return }
-                self.player.play()
+                self.startPlayback()
             }
         })
 
+        // Watchdog: never spin forever if a stream hangs without failing.
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard let self, !self.isReady, !self.isPlaying, !self.failed else { return }
+            self.handleLoadFailure("Timed out loading video")
+        }
+        loadWatchdog = watchdog
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: watchdog)
+
         player.replaceCurrentItem(with: item)
+    }
+
+    private func handleLoadFailure(_ message: String?) {
+        if !triedFallback, let fb = fallbackURL {
+            triedFallback = true
+            loadItem(url: fb)
+            startPlayback()
+            return
+        }
+        loadWatchdog?.cancel()
+        failed = true
+        errorMessage = message
+        isBuffering = false
+        isPlaying = false
     }
 
     func play() {
         userPaused = false
         if failed {
-            loadItem()
+            triedFallback = false
+            loadItem(url: primaryURL)
         }
-        player.play()
+        startPlayback()
     }
 
     func pause() {
@@ -226,8 +286,9 @@ final class VideoPlayerModel: ObservableObject {
 
     func retry() {
         userPaused = false
-        loadItem()
-        player.play()
+        triedFallback = false
+        loadItem(url: primaryURL)
+        startPlayback()
     }
 
     func seek(to seconds: Double, resumeIfPlaying: Bool = false) {
@@ -235,8 +296,8 @@ final class VideoPlayerModel: ObservableObject {
         currentTime = clamped
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-            guard let self, resumeIfPlaying, !self.userPaused else { return }
-            self.player.play()
+            guard let self, resumeIfPlaying else { return }
+            self.startPlayback()
         }
     }
 
@@ -256,6 +317,7 @@ final class VideoPlayerModel: ObservableObject {
     }
 
     deinit {
+        loadWatchdog?.cancel()
         if let to = timeObserver { player.removeTimeObserver(to) }
         for o in itemObservers { NotificationCenter.default.removeObserver(o) }
         player.pause()
@@ -324,7 +386,7 @@ struct InlineVideo: View {
     @Environment(\.mediaActive) private var mediaActive
 
     private var shouldPlay: Bool {
-        onScreen && mediaActive && !coordinator.fullScreenOpen && coordinator.appActive && coordinator.activeInlineID == token
+        onScreen && mediaActive && !coordinator.fullScreenOpen && coordinator.appActive && coordinator.activeInlineIDs.contains(token)
     }
 
     private var displayRatio: CGFloat {
@@ -398,7 +460,7 @@ struct InlineVideo: View {
     }
 }
 
-/// Owns the inline `AVPlayer` while a row is the active inline video; fades in over the poster once ready.
+/// Owns the inline `AVPlayer` while a row is active; poster shows through the clear player layer until frames render.
 private struct InlinePlayerLayer: View {
     let video: PostVideo
     let onRatio: (CGFloat) -> Void
@@ -407,14 +469,12 @@ private struct InlinePlayerLayer: View {
     init(video: PostVideo, onRatio: @escaping (CGFloat) -> Void) {
         self.video = video
         self.onRatio = onRatio
-        _model = StateObject(wrappedValue: VideoPlayerModel(url: video.url, inline: true, trackProgress: false))
+        _model = StateObject(wrappedValue: VideoPlayerModel(url: video.url, fallbackURL: video.downloadURL, inline: true, trackProgress: false))
     }
 
     var body: some View {
         ZStack {
             PlayerLayerView(player: model.player, fill: true)
-                .opacity(model.isReady ? 1 : 0)
-                .animation(.easeIn(duration: 0.15), value: model.isReady)
 
             if model.failed {
                 Button { model.retry() } label: {
@@ -429,7 +489,7 @@ private struct InlinePlayerLayer: View {
                     .background(Color.black.opacity(0.65), in: Capsule())
                 }
                 .buttonStyle(.plain)
-            } else if model.isBuffering && !model.isReady {
+            } else if model.isBuffering && !model.isPlaying {
                 ProgressView()
                     .tint(.white)
                     .padding(10)
@@ -458,7 +518,7 @@ struct VideoViewer: View {
 
     init(video: PostVideo) {
         self.video = video
-        _model = StateObject(wrappedValue: VideoPlayerModel(url: video.url, inline: false, trackProgress: !video.gif))
+        _model = StateObject(wrappedValue: VideoPlayerModel(url: video.url, fallbackURL: video.downloadURL, inline: false, trackProgress: !video.gif))
     }
 
     private var chromeVisible: Bool { showControls && dragY == 0 }
@@ -551,6 +611,14 @@ struct VideoViewer: View {
                 Text("Couldn't load video")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.white)
+                if let msg = model.errorMessage, !msg.isEmpty {
+                    Text(msg)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                        .frame(maxWidth: 260)
+                }
                 Button("Retry") {
                     model.retry()
                     scheduleHide()
@@ -724,12 +792,12 @@ struct VideoViewer: View {
     }
 
     private func save() async {
-        guard video.savable else { flash("Saving isn't supported for this video"); return }
+        guard let saveURL = video.saveURL else { flash("Saving isn't supported for this video"); return }
         guard !saving else { return }
         saving = true
         flash("Saving…")
         do {
-            let (tmp, _) = try await URLSession.shared.download(from: video.url)
+            let (tmp, _) = try await URLSession.shared.download(from: saveURL)
             let dest = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
             try FileManager.default.moveItem(at: tmp, to: dest)
             let saver = PhotoSaver { ok in

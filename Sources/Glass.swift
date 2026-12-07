@@ -133,16 +133,13 @@ struct FloatingBars: View {
 
 // MARK: - Swipe row
 
-/// Light-touch swipe: a short pull reveals the action and registers on release.
-/// Right = like, left = reply. The pan only begins for mostly-horizontal drags, so
-/// vertical scrolling is never blocked.
+/// Light-touch swipe: a short pull to the left reveals Like and registers on release.
+/// Right-swipes are ignored so iOS back-swipe / page-dismissal gestures always work freely.
 struct SwipeRow<Content: View>: View {
     let liked: Bool
     let onLike: () -> Void
-    let onReply: () -> Void
     @ViewBuilder let content: () -> Content
 
-    @EnvironmentObject var theme: Theme
     @State private var dx: CGFloat = 0
     @State private var armed = false
 
@@ -152,15 +149,16 @@ struct SwipeRow<Content: View>: View {
         content()
             .background(Color(.systemBackground))
             .offset(x: dx)
-            .background(alignment: dx >= 0 ? .leading : .trailing) { reveal }
+            .background(alignment: .trailing) { reveal }
             .background(SwipeCatcher(onChange: change, onEnd: end))
             .onDisappear { dx = 0; armed = false }
     }
 
     private func change(_ t: CGFloat) {
-        let a = abs(t)
+        let clamped = min(t, 0)
+        let a = abs(clamped)
         let eased = a <= trigger ? a : trigger + (a - trigger) * 0.35
-        dx = t < 0 ? -eased : eased
+        dx = -eased
         let now = a >= trigger
         if now != armed {
             armed = now
@@ -170,18 +168,16 @@ struct SwipeRow<Content: View>: View {
 
     private func end() {
         let fire = armed
-        let right = dx > 0
         withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { dx = 0 }
         armed = false
-        if fire { if right { onLike() } else { onReply() } }
+        if fire { onLike() }
     }
 
     private var reveal: some View {
-        let right = dx >= 0
         let on = abs(dx) >= trigger
-        return ZStack(alignment: right ? .leading : .trailing) {
-            (right ? Color.pink : theme.accent).opacity(on ? 1 : 0.7)
-            Image(systemName: right ? (liked ? "heart.slash.fill" : "heart.fill") : "bubble.left.fill")
+        return ZStack(alignment: .trailing) {
+            Color.pink.opacity(on ? 1 : 0.7)
+            Image(systemName: liked ? "heart.slash.fill" : "heart.fill")
                 .foregroundStyle(.white)
                 .font(.title3)
                 .scaleEffect(on ? 1.15 : 0.8)
@@ -191,7 +187,7 @@ struct SwipeRow<Content: View>: View {
     }
 }
 
-/// Attaches a horizontal-only pan recognizer to the enclosing scroll view, scoped to this row's frame.
+/// Attaches a left-only horizontal pan recognizer to the enclosing scroll view, scoped to this row's frame.
 struct SwipeCatcher: UIViewRepresentable {
     let onChange: (CGFloat) -> Void
     let onEnd: () -> Void
@@ -251,7 +247,8 @@ struct SwipeCatcher: UIViewRepresentable {
             let p = pan.location(in: probe)
             guard probe.bounds.contains(p) else { return false }
             let vel = pan.velocity(in: probe)
-            return abs(vel.x) > abs(vel.y) * 1.4
+            // Only claim left-swipes; leave right-swipes free for NavigationStack interactive pop.
+            return vel.x < 0 && abs(vel.x) > abs(vel.y) * 1.4
         }
 
         @objc func handle(_ g: UIPanGestureRecognizer) {

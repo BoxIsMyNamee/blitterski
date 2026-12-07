@@ -70,7 +70,30 @@ final class XWebSource: NSObject, WKScriptMessageHandler {
         webView.isUserInteractionEnabled = false
         super.init()
         ucc.add(self, name: "xcapture")
+
+        // The hidden timeline webview only needs GraphQL JSON, not images/videos/fonts.
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "xweb-block-media",
+            encodedContentRuleList: Self.blockMediaRules
+        ) { [weak self] list, _ in
+            guard let list else { return }
+            Task { @MainActor [weak self] in
+                self?.webView.configuration.userContentController.add(list)
+            }
+        }
     }
+
+    private static let blockMediaRules = """
+    [
+      {
+        "trigger": {
+          "url-filter": ".*",
+          "resource-type": ["image", "media", "font"]
+        },
+        "action": { "type": "block" }
+      }
+    ]
+    """
 
     /// Park the webview offscreen in the key window so iOS doesn't throttle it.
     private func attach() {
