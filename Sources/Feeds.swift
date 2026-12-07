@@ -428,6 +428,10 @@ final class FeedStore: ObservableObject {
             s.posts = replies
             s.error = nil
             registerQuotes(parents + replies)
+        } catch is CancellationError {
+            s.loading = false
+            states[key] = s
+            return
         } catch {
             s.error = error.localizedDescription
         }

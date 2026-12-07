@@ -29,22 +29,91 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         super.init()
         webView.navigationDelegate = self
         conf.userContentController.add(WeakHandler(self), name: "xdetail")
+
+        // The hidden webview never needs to download images, videos, or custom fonts.
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "xactions-block-media",
+            encodedContentRuleList: Self.blockMediaRules
+        ) { [weak self] list, _ in
+            guard let list else { return }
+            Task { @MainActor [weak self] in
+                self?.webView.configuration.userContentController.add(list)
+            }
+        }
     }
+
+    private static let blockMediaRules = """
+    [
+      {
+        "trigger": {
+          "url-filter": ".*",
+          "resource-type": ["image", "media", "font"]
+        },
+        "action": { "type": "block" }
+      }
+    ]
+    """
 
     // MARK: Replies (TweetDetail capture)
 
-    private var detailBodies: [String] = []
+    private var detailTargetID: String?
+    private var detailCont: CheckedContinuation<(parents: [Post], replies: [Post])?, Never>?
+    private var detailToken = UUID()
 
     private final class WeakHandler: NSObject, WKScriptMessageHandler {
         weak var target: XActionRunner?
         init(_ t: XActionRunner) { target = t }
         func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
-            guard let d = m.body as? [String: Any], let b = d["body"] as? String else { return }
-            Task { @MainActor in self.target?.detailBodies.append(b) }
+            guard let d = m.body as? [String: Any],
+                  let url = d["url"] as? String,
+                  let body = d["body"] as? String else { return }
+            Task { @MainActor in self.target?.handleDetail(url: url, body: body) }
         }
     }
 
     func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {}
+
+    private func handleDetail(url: String, body: String) {
+        guard let targetID = detailTargetID, detailCont != nil else { return }
+        if url.contains("focalTweetId") && !url.contains(targetID) { return }
+        guard body.contains("threaded_conversation_with_injections_v2") else { return }
+        let parsed = XTimelineParser.parseThread(Data(body.utf8), focalID: targetID)
+        finishDetail(parsed)
+    }
+
+    private func finishDetail(_ result: (parents: [Post], replies: [Post])?) {
+        guard let cont = detailCont else { return }
+        detailCont = nil
+        detailTargetID = nil
+        cont.resume(returning: result)
+    }
+
+    private func waitForDetail(focalID: String, timeout: Double, trigger: () -> Void) async -> (parents: [Post], replies: [Post])? {
+        if Task.isCancelled { return nil }
+        let token = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<(parents: [Post], replies: [Post])?, Never>) in
+                if Task.isCancelled {
+                    cont.resume(returning: nil)
+                    return
+                }
+                self.detailTargetID = focalID
+                self.detailToken = token
+                self.detailCont = cont
+                trigger()
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    guard let self, self.detailToken == token else { return }
+                    self.finishDetail(nil)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.detailToken == token else { return }
+                self.finishDetail(nil)
+            }
+        }
+    }
 
     private static let detailHook = """
     (function(){
@@ -72,28 +141,53 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     func thread(statusURL: URL) async throws -> (parents: [Post], replies: [Post]) {
         await lock.acquire()
         defer { lock.release() }
+        try Task.checkCancellation()
         attach()
         await XSession.ensureCookies()
-        detailBodies = []
+        try Task.checkCancellation()
+
         let id = statusURL.lastPathComponent
-        await load(statusURL)
-        let start = Date()
-        var bestParents: [Post] = []
-        var bestReplies: [Post] = []
-        while Date().timeIntervalSince(start) < 15 {
-            for b in detailBodies {
-                let found = XTimelineParser.parseThread(Data(b.utf8), focalID: id)
-                if found.parents.count > bestParents.count { bestParents = found.parents }
-                if found.replies.count > bestReplies.count { bestReplies = found.replies }
+        let currentHost = webView.url?.host?.lowercased() ?? ""
+        let currentPath = webView.url?.path ?? ""
+        let onX = currentHost.hasSuffix("x.com") && !currentPath.lowercased().contains("/login")
+
+        // Fast path: when x.com is already booted in the hidden webview, drive its client-side
+        // router via pushState + popstate so TweetDetail fires without reloading the whole SPA.
+        if onX && currentPath != statusURL.path {
+            let spaPath = statusURL.path
+            let spaResult = await waitForDetail(focalID: id, timeout: 2.2) {
+                self.webView.evaluateJavaScript(
+                    "history.pushState(null, '', \(Self.jsString(spaPath))); window.dispatchEvent(new PopStateEvent('popstate'));",
+                    completionHandler: nil
+                )
             }
-            if (!bestReplies.isEmpty || !bestParents.isEmpty) && Date().timeIntervalSince(start) > 2.5 { break }
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            if let spaResult { return spaResult }
+            try Task.checkCancellation()
         }
-        return (bestParents, bestReplies)
+
+        // Fallback / cold load: load the URL directly and return the instant TweetDetail arrives.
+        let loadResult = await waitForDetail(focalID: id, timeout: 14.0) {
+            self.webView.load(URLRequest(url: statusURL))
+        }
+        try Task.checkCancellation()
+        if let loadResult { return loadResult }
+        if (webView.url?.path.lowercased() ?? "").contains("/login") {
+            throw XError.notLoggedIn
+        }
+        throw XError.timeout
     }
 
     func replies(statusURL: URL) async throws -> [Post] {
         try await thread(statusURL: statusURL).replies
+    }
+
+    private static func jsString(_ s: String) -> String {
+        let esc = s
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+        return "'\(esc)'"
     }
 
     private func attach() {
@@ -123,12 +217,25 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         // Tweet id for finding the right article on the status page.
         let id = statusURL?.lastPathComponent ?? ""
 
-        await load(target)
-        let result = try await webView.callAsyncJavaScript(
+        // If the hidden webview is already on this status page (e.g. from loading replies),
+        // run the action immediately without reloading the page.
+        let samePage = (target.path != "/compose/post") && (webView.url?.path == target.path)
+        if !samePage {
+            await load(target)
+        }
+        var result = try await webView.callAsyncJavaScript(
             Self.script,
             arguments: ["op": op, "id": id, "text": text],
             in: nil, contentWorld: .page)
-        let s = (result as? String) ?? "no-result"
+        var s = (result as? String) ?? "no-result"
+        if samePage && s != "ok" && s != "already" {
+            await load(target)
+            result = try await webView.callAsyncJavaScript(
+                Self.script,
+                arguments: ["op": op, "id": id, "text": text],
+                in: nil, contentWorld: .page)
+            s = (result as? String) ?? "no-result"
+        }
         guard s == "ok" || s == "already" else { throw XError.actionFailed(s) }
     }
 

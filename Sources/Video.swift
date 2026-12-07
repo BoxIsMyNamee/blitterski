@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import Combine
+import UIKit
 
 /// Global mute preference. Videos start muted; whatever you pick sticks across videos and launches.
 final class VideoPrefs: ObservableObject {
@@ -16,43 +17,249 @@ final class VideoPrefs: ObservableObject {
 
     private func applySession() {
         let s = AVAudioSession.sharedInstance()
-        try? s.setCategory(muted ? .ambient : .playback, options: muted ? [.mixWithOthers] : [])
-        if !muted { try? s.setActive(true) }
+        if muted {
+            try? s.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
+        } else {
+            try? s.setCategory(.playback, mode: .moviePlayback, options: [])
+            try? s.setActive(true)
+        }
     }
 }
 
-final class LoopingPlayer: ObservableObject {
-    let player = AVPlayer()
-    @Published var ratio: CGFloat?
-    private var bag = Set<AnyCancellable>()
-    private var endObserver: NSObjectProtocol?
+/// Coordinates active video playback across the app so at most one inline video decodes at a time,
+/// inline videos pause immediately when the full-screen viewer opens, and playback pauses in background.
+@MainActor
+final class VideoCoordinator: ObservableObject {
+    static let shared = VideoCoordinator()
 
-    init(url: URL) {
-        let item = AVPlayerItem(url: url)
-        player.replaceCurrentItem(with: item)
+    @Published var fullScreenOpen = false
+    @Published var appActive = true
+    @Published private(set) var activeInlineID: UUID?
+
+    private var visibleInlineIDs: [UUID] = []
+    private var observers: [NSObjectProtocol] = []
+
+    init() {
+        let nc = NotificationCenter.default
+        observers.append(nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.appActive = false }
+        })
+        observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.appActive = true }
+        })
+    }
+
+    func registerInline(_ id: UUID) {
+        visibleInlineIDs.removeAll { $0 == id }
+        visibleInlineIDs.append(id)
+        activeInlineID = visibleInlineIDs.last
+    }
+
+    func unregisterInline(_ id: UUID) {
+        visibleInlineIDs.removeAll { $0 == id }
+        activeInlineID = visibleInlineIDs.last
+    }
+}
+
+/// Manages one `AVPlayer` instance with buffering/failure observation, smooth looping,
+/// stall recovery, optional timeline tracking, and deterministic resource teardown.
+final class VideoPlayerModel: ObservableObject {
+    let url: URL
+    let inline: Bool
+    let player = AVPlayer()
+
+    @Published var isPlaying = false
+    @Published var isBuffering = true
+    @Published var isReady = false
+    @Published var failed = false
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+    @Published var naturalRatio: CGFloat?
+
+    var isScrubbing = false
+    private var userPaused = false
+    private var bag = Set<AnyCancellable>()
+    private var itemBag = Set<AnyCancellable>()
+    private var itemObservers: [NSObjectProtocol] = []
+    private var timeObserver: Any?
+
+    init(url: URL, inline: Bool, trackProgress: Bool = false) {
+        self.url = url
+        self.inline = inline
+
         player.actionAtItemEnd = .none
+        player.automaticallyWaitsToMinimizeStalling = true
+        player.preventsDisplaySleepDuringVideoPlayback = !inline
         player.isMuted = VideoPrefs.shared.muted
-        endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
-        ) { [weak self] _ in
-            self?.player.seek(to: .zero)
-            self?.player.play()
-        }
-        item.publisher(for: \.presentationSize)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] size in
-                if size.width > 0, size.height > 0 { self?.ratio = size.width / size.height }
-            }
-            .store(in: &bag)
+
         VideoPrefs.shared.$muted
             .receive(on: DispatchQueue.main)
             .sink { [weak self] m in self?.player.isMuted = m }
             .store(in: &bag)
+
+        player.publisher(for: \.timeControlStatus)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] status in
+                guard let self else { return }
+                switch status {
+                case .playing:
+                    self.isPlaying = true
+                    self.isBuffering = false
+                    self.isReady = true
+                case .waitingToPlayAtSpecifiedRate:
+                    self.isPlaying = false
+                    self.isBuffering = !self.failed
+                case .paused:
+                    self.isPlaying = false
+                    self.isBuffering = false
+                @unknown default:
+                    break
+                }
+            }
+            .store(in: &bag)
+
+        if trackProgress {
+            let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
+            timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+                guard let self, !self.isScrubbing else { return }
+                let secs = time.seconds
+                if secs.isFinite && secs >= 0 { self.currentTime = secs }
+                if let dur = self.player.currentItem?.duration.seconds, dur.isFinite && dur > 0 {
+                    self.duration = dur
+                }
+            }
+        }
+
+        loadItem()
+    }
+
+    private func clearItemObservers() {
+        for o in itemObservers { NotificationCenter.default.removeObserver(o) }
+        itemObservers.removeAll()
+        itemBag.removeAll()
+    }
+
+    private func loadItem() {
+        clearItemObservers()
+        failed = false
+        isBuffering = true
+        isReady = false
+
+        let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = inline ? 3.0 : 10.0
+
+        item.publisher(for: \.status)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] status in
+                guard let self else { return }
+                switch status {
+                case .readyToPlay:
+                    self.failed = false
+                    self.isReady = true
+                    let d = item.duration.seconds
+                    if d.isFinite && d > 0 { self.duration = d }
+                    if !self.userPaused { self.player.play() }
+                case .failed:
+                    self.failed = true
+                    self.isBuffering = false
+                    self.isPlaying = false
+                default:
+                    break
+                }
+            }
+            .store(in: &itemBag)
+
+        item.publisher(for: \.presentationSize)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] size in
+                if size.width > 0, size.height > 0 {
+                    self?.naturalRatio = size.width / size.height
+                }
+            }
+            .store(in: &itemBag)
+
+        let nc = NotificationCenter.default
+        itemObservers.append(nc.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                guard let self, !self.userPaused else { return }
+                self.player.play()
+            }
+        })
+        itemObservers.append(nc.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            self?.failed = true
+            self?.isBuffering = false
+            self?.isPlaying = false
+        })
+        itemObservers.append(nc.addObserver(forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main) { [weak self] _ in
+            guard let self, !self.userPaused else { return }
+            self.isBuffering = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, !self.userPaused, !self.failed else { return }
+                self.player.play()
+            }
+        })
+
+        player.replaceCurrentItem(with: item)
+    }
+
+    func play() {
+        userPaused = false
+        if failed {
+            loadItem()
+        }
+        player.play()
+    }
+
+    func pause() {
+        userPaused = true
+        player.pause()
+    }
+
+    func togglePlayPause() {
+        if isPlaying || (!userPaused && isBuffering) {
+            pause()
+        } else {
+            play()
+        }
+    }
+
+    func retry() {
+        userPaused = false
+        loadItem()
+        player.play()
+    }
+
+    func seek(to seconds: Double, resumeIfPlaying: Bool = false) {
+        let clamped = min(max(seconds, 0), max(duration, 0))
+        currentTime = clamped
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            guard let self, resumeIfPlaying, !self.userPaused else { return }
+            self.player.play()
+        }
+    }
+
+    func skip(by delta: Double) {
+        seek(to: currentTime + delta, resumeIfPlaying: !userPaused)
+    }
+
+    func teardown() {
+        if let to = timeObserver {
+            player.removeTimeObserver(to)
+            timeObserver = nil
+        }
+        clearItemObservers()
+        bag.removeAll()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
     }
 
     deinit {
-        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        if let to = timeObserver { player.removeTimeObserver(to) }
+        for o in itemObservers { NotificationCenter.default.removeObserver(o) }
         player.pause()
+        player.replaceCurrentItem(with: nil)
     }
 }
 
@@ -62,30 +269,38 @@ struct PlayerLayerView: UIViewRepresentable {
 
     final class V: UIView {
         override class var layerClass: AnyClass { AVPlayerLayer.self }
-        var layer_: AVPlayerLayer { layer as! AVPlayerLayer }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
     }
 
     func makeUIView(context: Context) -> V {
         let v = V()
-        v.layer_.player = player
-        v.layer_.videoGravity = fill ? .resizeAspectFill : .resizeAspect
+        v.playerLayer.player = player
+        v.playerLayer.videoGravity = fill ? .resizeAspectFill : .resizeAspect
         v.backgroundColor = .clear
         return v
     }
 
-    func updateUIView(_ v: V, context: Context) { v.layer_.player = player }
+    func updateUIView(_ v: V, context: Context) {
+        if v.playerLayer.player !== player { v.playerLayer.player = player }
+        let gravity: AVLayerVideoGravity = fill ? .resizeAspectFill : .resizeAspect
+        if v.playerLayer.videoGravity != gravity { v.playerLayer.videoGravity = gravity }
+    }
 }
 
 struct MuteButton: View {
     @ObservedObject private var prefs = VideoPrefs.shared
+    var size: CGFloat = 32
+
     var body: some View {
         Button { prefs.muted.toggle() } label: {
             Image(systemName: prefs.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                .font(.footnote.weight(.semibold)).foregroundStyle(.white)
-                .frame(width: 30, height: 30)
-                .background(Color.black.opacity(0.55), in: Circle())
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(width: size, height: size)
+                .background(Color.black.opacity(0.6), in: Circle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(prefs.muted ? "Unmute" : "Mute")
     }
 }
 
@@ -101,121 +316,508 @@ extension EnvironmentValues {
 /// Autoplays (muted by default) and loops while on screen; tap opens the full-screen viewer.
 struct InlineVideo: View {
     let video: PostVideo
-    @State private var active = false
+    @State private var token = UUID()
+    @State private var onScreen = false
     @State private var viewing: PostVideo?
+    @State private var discoveredRatio: CGFloat?
+    @ObservedObject private var coordinator = VideoCoordinator.shared
     @Environment(\.mediaActive) private var mediaActive
+
+    private var shouldPlay: Bool {
+        onScreen && mediaActive && !coordinator.fullScreenOpen && coordinator.appActive && coordinator.activeInlineID == token
+    }
+
+    private var displayRatio: CGFloat {
+        let raw = video.aspectRatio ?? discoveredRatio ?? (16.0 / 9.0)
+        return min(max(raw, 0.75), 2.0)
+    }
+
+    var body: some View {
+        Color.black
+            .frame(maxWidth: .infinity)
+            .aspectRatio(displayRatio, contentMode: .fit)
+            .frame(maxHeight: 460)
+            .overlay {
+                ZStack {
+                    if let p = video.poster {
+                        CachedImage(url: p, fill: true)
+                    } else {
+                        Color.gray.opacity(0.2)
+                    }
+                    if shouldPlay {
+                        InlinePlayerLayer(video: video) { r in
+                            if discoveredRatio == nil { discoveredRatio = r }
+                        }
+                    } else if !video.gif {
+                        Image(systemName: "play.fill")
+                            .font(.title3)
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(Color.black.opacity(0.55), in: Circle())
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
+            .clipped()
+            .contentShape(Rectangle())
+            .onTapGesture { viewing = video }
+            .overlay(alignment: .bottomLeading) {
+                if video.gif {
+                    Text("GIF")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Color.black.opacity(0.65), in: Capsule())
+                        .padding(8)
+                        .allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !video.gif {
+                    MuteButton()
+                        .padding(8)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .onAppear {
+                onScreen = true
+                if mediaActive { coordinator.registerInline(token) }
+            }
+            .onDisappear {
+                onScreen = false
+                coordinator.unregisterInline(token)
+            }
+            .onChange(of: mediaActive) { active in
+                if active && onScreen {
+                    coordinator.registerInline(token)
+                } else {
+                    coordinator.unregisterInline(token)
+                }
+            }
+            .fullScreenCover(item: $viewing) { VideoViewer(video: $0) }
+    }
+}
+
+/// Owns the inline `AVPlayer` while a row is the active inline video; fades in over the poster once ready.
+private struct InlinePlayerLayer: View {
+    let video: PostVideo
+    let onRatio: (CGFloat) -> Void
+    @StateObject private var model: VideoPlayerModel
+
+    init(video: PostVideo, onRatio: @escaping (CGFloat) -> Void) {
+        self.video = video
+        self.onRatio = onRatio
+        _model = StateObject(wrappedValue: VideoPlayerModel(url: video.url, inline: true, trackProgress: false))
+    }
 
     var body: some View {
         ZStack {
-            // Poster stays underneath so nothing pops in; the player draws over it once it has a frame.
-            if let p = video.poster { CachedImage(url: p) } else { Color.gray.opacity(0.2) }
-            if active && mediaActive { Player(video: video, inline: true) }
+            PlayerLayerView(player: model.player, fill: true)
+                .opacity(model.isReady ? 1 : 0)
+                .animation(.easeIn(duration: 0.15), value: model.isReady)
+
+            if model.failed {
+                Button { model.retry() } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.headline)
+                        Text("Retry")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(Color.black.opacity(0.65), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            } else if model.isBuffering && !model.isReady {
+                ProgressView()
+                    .tint(.white)
+                    .padding(10)
+                    .background(Color.black.opacity(0.5), in: Circle())
+                    .allowsHitTesting(false)
+            }
         }
-        .aspectRatio(16 / 9, contentMode: .fit)
-        .frame(maxWidth: .infinity)
-        .background(Color.black)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .contentShape(Rectangle())
-        .onTapGesture { viewing = video }
-        .onAppear { active = true }
-        .onDisappear { active = false }
-        .fullScreenCover(item: $viewing) { VideoViewer(video: $0) }
+        .onAppear { model.play() }
+        .onDisappear { model.teardown() }
+        .onChange(of: model.naturalRatio) { r in
+            if let r { onRatio(r) }
+        }
     }
 }
 
-/// Owns the player for one video; created when it appears, torn down when it leaves.
-struct Player: View {
-    let video: PostVideo
-    var inline = false
-    @StateObject private var lp: LoopingPlayer
-
-    init(video: PostVideo, inline: Bool = false) {
-        self.video = video
-        self.inline = inline
-        _lp = StateObject(wrappedValue: LoopingPlayer(url: video.url))
-    }
-
-    var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            PlayerLayerView(player: lp.player)
-            if !video.gif { MuteButton().padding(8) }
-        }
-        .onAppear { lp.player.play() }
-        .onDisappear { lp.player.pause() }
-    }
-}
-
+/// Full-screen video player with safe-area-aware controls, scrubber, skip/play/pause, mute, save, and swipe-to-dismiss.
 struct VideoViewer: View {
     let video: PostVideo
+    @StateObject private var model: VideoPlayerModel
+    @State private var showControls = true
+    @State private var hideTask: Task<Void, Never>?
     @State private var dragY: CGFloat = 0
     @State private var note: String?
+    @State private var saving = false
     @Environment(\.dismiss) private var dismiss
 
+    init(video: PostVideo) {
+        self.video = video
+        _model = StateObject(wrappedValue: VideoPlayerModel(url: video.url, inline: false, trackProgress: !video.gif))
+    }
+
+    private var chromeVisible: Bool { showControls && dragY == 0 }
+
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Color.black.opacity(max(0.15, 1 - Double(abs(dragY)) / 350)).ignoresSafeArea()
-            Player(video: video)
+        ZStack {
+            Color.black
+                .opacity(max(0.15, 1 - Double(abs(dragY)) / 350))
                 .ignoresSafeArea()
-                .offset(y: dragY)
-                .gesture(
-                    DragGesture()
-                        .onChanged { dragY = $0.translation.height }
-                        .onEnded { v in
-                            if abs(v.translation.height) > 110 || abs(v.predictedEndTranslation.height) > 400 {
-                                dismiss()
-                            } else {
-                                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { dragY = 0 }
-                            }
-                        }
-                )
-                .contextMenu {
-                    Button { Task { await save() } } label: { Label("Save to Photos", systemImage: "square.and.arrow.down") }
+
+            // Video surface + poster underneath
+            ZStack {
+                if !model.isReady, let p = video.poster {
+                    CachedImage(url: p, fill: false)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            HStack(spacing: 10) {
-                if video.savable {
-                    Button { Task { await save() } } label: {
-                        Image(systemName: "square.and.arrow.down")
-                            .font(.headline).foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
-                            .background(Color.black.opacity(0.5), in: Circle())
-                    }
-                }
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark")
-                        .font(.headline).foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
-                        .background(Color.black.opacity(0.5), in: Circle())
-                }
+                PlayerLayerView(player: model.player, fill: false)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .padding(16)
-            .opacity(dragY == 0 ? 1 : 0)
+            .ignoresSafeArea()
+            .offset(y: dragY)
+            .contentShape(Rectangle())
+            .onTapGesture { toggleControls() }
+            .gesture(dismissDrag)
+
+            // Center status / transport controls
+            if dragY == 0 {
+                centerOverlay
+            }
+
+            // Safe-area-aware top and bottom chrome
+            VStack(spacing: 0) {
+                topBar
+                Spacer()
+                bottomBar
+            }
+            .opacity(chromeVisible ? 1 : 0)
+            .animation(.easeInOut(duration: 0.2), value: chromeVisible)
+            .allowsHitTesting(chromeVisible)
         }
         .overlay(alignment: .bottom) {
             if let note {
-                Text(note).font(.footnote).foregroundStyle(.white)
+                Text(note)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(Color.black.opacity(0.7), in: Capsule())
-                    .padding(.bottom, 40)
+                    .background(Color.black.opacity(0.75), in: Capsule())
+                    .padding(.bottom, 100)
+                    .transition(.opacity)
             }
+        }
+        .statusBarHidden(!showControls)
+        .onAppear {
+            VideoCoordinator.shared.fullScreenOpen = true
+            model.play()
+            scheduleHide()
+        }
+        .onDisappear {
+            hideTask?.cancel()
+            model.teardown()
+            VideoCoordinator.shared.fullScreenOpen = false
+        }
+    }
+
+    private var dismissDrag: some Gesture {
+        DragGesture(minimumDistance: 16)
+            .onChanged { v in
+                // Only engage vertical dismiss when dragging mostly vertically.
+                if dragY != 0 || abs(v.translation.height) > abs(v.translation.width) * 1.25 {
+                    dragY = v.translation.height
+                }
+            }
+            .onEnded { v in
+                guard dragY != 0 else { return }
+                if abs(v.translation.height) > 110 || abs(v.predictedEndTranslation.height) > 420 {
+                    dismiss()
+                } else {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) { dragY = 0 }
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var centerOverlay: some View {
+        if model.failed {
+            VStack(spacing: 12) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.title2)
+                    .foregroundStyle(.white)
+                Text("Couldn't load video")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                Button("Retry") {
+                    model.retry()
+                    scheduleHide()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(20)
+            .background(Color.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 16))
+        } else if model.isBuffering && !model.isPlaying {
+            ProgressView()
+                .controlSize(.large)
+                .tint(.white)
+                .padding(18)
+                .background(Color.black.opacity(0.5), in: Circle())
+        } else if showControls && !video.gif {
+            HStack(spacing: 36) {
+                Button {
+                    model.skip(by: -10)
+                    scheduleHide()
+                } label: {
+                    Image(systemName: "gobackward.10")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 48, height: 48)
+                        .background(Color.black.opacity(0.5), in: Circle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    model.togglePlayPause()
+                    scheduleHide()
+                } label: {
+                    Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.title.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 64, height: 64)
+                        .background(Color.black.opacity(0.55), in: Circle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    model.skip(by: 10)
+                    scheduleHide()
+                } label: {
+                    Image(systemName: "goforward.10")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 48, height: 48)
+                        .background(Color.black.opacity(0.5), in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+            .transition(.opacity)
+        }
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            Spacer()
+            if video.savable {
+                Button { Task { await save() } } label: {
+                    Group {
+                        if saving {
+                            ProgressView().tint(.white)
+                        } else {
+                            Image(systemName: "square.and.arrow.down")
+                                .font(.headline)
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .frame(width: 40, height: 40)
+                    .background(Color.black.opacity(0.55), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(saving)
+            }
+            Button { dismiss() } label: {
+                Image(systemName: "xmark")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(Color.black.opacity(0.55), in: Circle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 16)
+        .background(
+            LinearGradient(colors: [Color.black.opacity(0.55), Color.clear], startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea(edges: .top)
+        )
+    }
+
+    private var bottomBar: some View {
+        VStack(spacing: 10) {
+            if video.gif {
+                HStack {
+                    Text("GIF")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9).padding(.vertical, 4)
+                        .background(Color.black.opacity(0.6), in: Capsule())
+                    Spacer()
+                }
+            } else {
+                if model.duration > 0 {
+                    VideoScrubber(
+                        currentTime: model.currentTime,
+                        duration: model.duration,
+                        onEditingChanged: { editing in
+                            model.isScrubbing = editing
+                            if editing {
+                                hideTask?.cancel()
+                            } else {
+                                scheduleHide()
+                            }
+                        },
+                        onSeek: { secs in
+                            model.seek(to: secs, resumeIfPlaying: !model.isScrubbing)
+                        }
+                    )
+                }
+
+                HStack(spacing: 12) {
+                    Button {
+                        model.togglePlayPause()
+                        scheduleHide()
+                    } label: {
+                        Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .background(Color.black.opacity(0.55), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if model.duration > 0 {
+                        Text("\(formatVideoTime(model.currentTime)) / \(formatVideoTime(model.duration))")
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                    }
+
+                    Spacer()
+
+                    MuteButton(size: 34)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 16)
+        .padding(.bottom, 14)
+        .background(
+            LinearGradient(colors: [Color.clear, Color.black.opacity(0.65)], startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea(edges: .bottom)
+        )
+    }
+
+    private func toggleControls() {
+        withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() }
+        if showControls { scheduleHide() } else { hideTask?.cancel() }
+    }
+
+    private func scheduleHide() {
+        hideTask?.cancel()
+        hideTask = Task {
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled, !model.isScrubbing, model.isPlaying else { return }
+            withAnimation(.easeInOut(duration: 0.2)) { showControls = false }
         }
     }
 
     private func save() async {
         guard video.savable else { flash("Saving isn't supported for this video"); return }
+        guard !saving else { return }
+        saving = true
+        flash("Saving…")
         do {
             let (tmp, _) = try await URLSession.shared.download(from: video.url)
             let dest = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
             try FileManager.default.moveItem(at: tmp, to: dest)
-            let saver = PhotoSaver { ok in flash(ok ? "Saved to Photos" : "Couldn't save (allow Photos access)") }
+            let saver = PhotoSaver { ok in
+                saving = false
+                flash(ok ? "Saved to Photos" : "Couldn't save (allow Photos access)")
+            }
             PhotoSaver.keep = saver
             UISaveVideoAtPathToSavedPhotosAlbum(dest.path, saver, #selector(PhotoSaver.videoDone(_:error:context:)), nil)
         } catch {
+            saving = false
             flash("Couldn't download the video")
         }
     }
 
     private func flash(_ s: String) {
         withAnimation { note = s }
-        Task { try? await Task.sleep(nanoseconds: 2_000_000_000); withAnimation { note = nil } }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if note == s { withAnimation { note = nil } }
+        }
     }
+}
+
+private struct VideoScrubber: View {
+    let currentTime: Double
+    let duration: Double
+    let onEditingChanged: (Bool) -> Void
+    let onSeek: (Double) -> Void
+
+    @State private var dragging = false
+    @State private var dragFraction: Double = 0
+
+    private var fraction: Double {
+        if dragging { return dragFraction }
+        guard duration > 0 else { return 0 }
+        return min(max(currentTime / duration, 0), 1)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = max(geo.size.width, 1)
+            let fillW = w * fraction
+            let trackH: CGFloat = dragging ? 6 : 4
+            let knob: CGFloat = dragging ? 16 : 12
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.3))
+                    .frame(height: trackH)
+                Capsule()
+                    .fill(Color.white)
+                    .frame(width: fillW, height: trackH)
+                Circle()
+                    .fill(Color.white)
+                    .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                    .frame(width: knob, height: knob)
+                    .offset(x: min(max(fillW - knob / 2, 0), max(w - knob, 0)))
+            }
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { v in
+                        if !dragging {
+                            dragging = true
+                            onEditingChanged(true)
+                        }
+                        let f = min(max(Double(v.location.x / w), 0), 1)
+                        dragFraction = f
+                        onSeek(f * duration)
+                    }
+                    .onEnded { v in
+                        let f = min(max(Double(v.location.x / w), 0), 1)
+                        dragFraction = f
+                        dragging = false
+                        onEditingChanged(false)
+                        onSeek(f * duration)
+                    }
+            )
+        }
+        .frame(height: 30)
+    }
+}
+
+private func formatVideoTime(_ seconds: Double) -> String {
+    guard seconds.isFinite && seconds >= 0 else { return "0:00" }
+    let total = Int(seconds.rounded(.down))
+    let mins = total / 60
+    let secs = total % 60
+    return String(format: "%d:%02d", mins, secs)
 }

@@ -25,8 +25,12 @@ enum XTimelineParser {
             guard let entries = ins["entries"] as? [[String: Any]] else { continue }
             for e in entries {
                 // Only plain tweets: skips cursors, promoted items, who-to-follow, conversation modules.
-                guard (e["entryId"] as? String ?? "").hasPrefix("tweet-"),
-                      var r = dig(e, ["content", "itemContent", "tweet_results", "result"]) as? [String: Any]
+                let entryId = e["entryId"] as? String ?? ""
+                guard entryId.hasPrefix("tweet-"),
+                      let content = e["content"] as? [String: Any],
+                      !isPromoted(content, entryId: entryId),
+                      var r = dig(content, ["itemContent", "tweet_results", "result"]) as? [String: Any],
+                      r["promotedMetadata"] == nil
                 else { continue }
                 if let inner = r["tweet"] as? [String: Any] { r = inner } // TweetWithVisibilityResults
                 if let p = post(from: r) { posts.append(p) }
@@ -49,9 +53,12 @@ enum XTimelineParser {
         var seen = Set<String>([focalID])
         var sawFocal = false
 
-        func extract(_ container: [String: Any]) -> Post? {
+        func extract(_ container: [String: Any], entryId: String?) -> Post? {
+            if isPromoted(container, entryId: entryId) { return nil }
             guard var r = dig(container, ["itemContent", "tweet_results", "result"]) as? [String: Any] else { return nil }
+            if r["promotedMetadata"] != nil { return nil }
             if let inner = r["tweet"] as? [String: Any] { r = inner }
+            if r["promotedMetadata"] != nil { return nil }
             return post(from: r)
         }
 
@@ -62,7 +69,8 @@ enum XTimelineParser {
                     sawFocal = true
                     continue
                 }
-                if id.hasPrefix("tweet-"), let content = e["content"] as? [String: Any], let p = extract(content) {
+                if id.lowercased().contains("promoted") { continue }
+                if id.hasPrefix("tweet-"), let content = e["content"] as? [String: Any], let p = extract(content, entryId: id) {
                     if seen.insert(p.id).inserted {
                         if sawFocal { replies.append(p) } else { parents.append(p) }
                     }
@@ -71,13 +79,34 @@ enum XTimelineParser {
                 guard id.hasPrefix("conversationthread-") else { continue }
                 sawFocal = true
                 for it in (dig(e, ["content", "items"]) as? [[String: Any]]) ?? [] {
-                    if let item = it["item"] as? [String: Any], let p = extract(item), seen.insert(p.id).inserted {
+                    let itemID = it["entryId"] as? String
+                    if isPromoted(it, entryId: itemID) { continue }
+                    if let item = it["item"] as? [String: Any],
+                       let p = extract(item, entryId: itemID),
+                       seen.insert(p.id).inserted {
                         replies.append(p)
                     }
                 }
             }
         }
         return (parents, replies)
+    }
+
+    private static func isPromoted(_ container: [String: Any], entryId: String?) -> Bool {
+        if let eid = entryId?.lowercased(), eid.contains("promoted") { return true }
+        if container["promotedMetadata"] != nil { return true }
+        if let ic = container["itemContent"] as? [String: Any] {
+            if ic["promotedMetadata"] != nil { return true }
+            if let dt = ic["tweetDisplayType"] as? String, dt.lowercased().contains("promoted") { return true }
+            if let it = ic["itemType"] as? String, it.lowercased().contains("promoted") { return true }
+        }
+        if let cei = container["clientEventInfo"] as? [String: Any] {
+            if let comp = cei["component"] as? String, comp.lowercased().contains("promoted") { return true }
+            if let elem = cei["element"] as? String, elem.lowercased().contains("promoted") { return true }
+            if let inj = dig(cei, ["details", "timelinesDetails", "injectionType"]) as? String,
+               inj.lowercased().contains("promoted") { return true }
+        }
+        return false
     }
 
     static func post(from raw: [String: Any]) -> Post? {
@@ -137,9 +166,19 @@ enum XTimelineParser {
                 let best = variants
                     .filter { ($0["content_type"] as? String) == "video/mp4" }
                     .max { ($0["bitrate"] as? Int ?? 0) < ($1["bitrate"] as? Int ?? 0) }
-                if let u = (best?["url"] as? String).flatMap(URL.init(string:)) {
-                    videos.append(PostVideo(url: u, poster: (m["media_url_https"] as? String).flatMap(URL.init(string:)),
-                                            gif: type == "animated_gif"))
+                let fallback = variants.first { ($0["content_type"] as? String) == "application/x-mpegURL" }
+                if let u = ((best ?? fallback)?["url"] as? String).flatMap(URL.init(string:)) {
+                    var ratio: CGFloat? = nil
+                    if let ar = dig(m, ["video_info", "aspect_ratio"]) as? [NSNumber], ar.count == 2, ar[1].doubleValue > 0 {
+                        ratio = CGFloat(ar[0].doubleValue / ar[1].doubleValue)
+                    } else if let w = dig(m, ["original_info", "width"]) as? Double,
+                              let h = dig(m, ["original_info", "height"]) as? Double, h > 0 {
+                        ratio = CGFloat(w / h)
+                    }
+                    videos.append(PostVideo(url: u,
+                                            poster: (m["media_url_https"] as? String).flatMap(URL.init(string:)),
+                                            gif: type == "animated_gif",
+                                            aspectRatio: ratio))
                     continue
                 }
             }

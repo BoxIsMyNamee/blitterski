@@ -84,10 +84,11 @@ struct BskyRatio: Decodable {
 
 final class BskyEmbed: Decodable {
     let images: [BskyImage]?
-    let thumbnail: String?   // video poster
-    let playlist: String?    // video HLS playlist
+    let thumbnail: String?      // video poster
+    let playlist: String?       // video HLS playlist
+    let aspectRatio: BskyRatio? // video aspect ratio
     let record: BskyRecordView? // quoted post (record / recordWithMedia)
-    let media: BskyEmbed?    // recordWithMedia
+    let media: BskyEmbed?       // recordWithMedia
 }
 
 final class BskyRecordView: Decodable {
@@ -522,7 +523,8 @@ actor BlueskyClient {
     private static func videoList(_ e: BskyEmbed?) -> [PostVideo] {
         guard let e else { return [] }
         if let p = e.playlist, let u = URL(string: p) {
-            return [PostVideo(url: u, poster: e.thumbnail.flatMap(URL.init(string:)))]
+            let ar = e.aspectRatio.flatMap { $0.height > 0 ? CGFloat($0.width / $0.height) : nil }
+            return [PostVideo(url: u, poster: e.thumbnail.flatMap(URL.init(string:)), aspectRatio: ar)]
         }
         return videoList(e.media)
     }

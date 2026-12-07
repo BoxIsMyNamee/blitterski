@@ -8,6 +8,7 @@ struct PostDetailView: View {
     @State private var text = ""
     @State private var sending = false
     @State private var error: String?
+    @State private var isVisible = true
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -18,6 +19,9 @@ struct PostDetailView: View {
                 Text("Post unavailable").foregroundStyle(.secondary)
             }
         }
+        .environment(\.mediaActive, isVisible)
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
         .navigationTitle("Post")
         .navigationBarTitleDisplayMode(.inline)
     }
