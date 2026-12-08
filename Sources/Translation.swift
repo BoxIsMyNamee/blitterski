@@ -95,9 +95,6 @@ final class Translator: ObservableObject {
         let payload: [String: Any] = [
             "contents": [
                 ["parts": [["text": prompt]]]
-            ],
-            "generationConfig": [
-                "temperature": 0.2
             ]
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
@@ -311,12 +308,20 @@ final class VideoSubtitleService: ObservableObject {
             case .success(let cues):
                 self.cuesByURL[keyURL] = cues
                 self.errors[keyURL] = nil
-                Self.writeDiskCache(cues, for: keyURL)
+                if !cues.isEmpty {
+                    Self.writeDiskCache(cues, for: keyURL)
+                }
             case .failure(let err):
                 self.errors[keyURL] = err.localizedDescription
             }
             self.drainPrefetchQueue()
         }
+    }
+
+    func retrySubtitles(for video: PostVideo) {
+        cuesByURL[video.url] = nil
+        errors[video.url] = nil
+        ensureSubtitles(for: video)
     }
 
     private static func generateSubtitles(sourceURL: URL, apiKey: String) async -> Result<[SubtitleCue], Error> {
@@ -344,7 +349,7 @@ final class VideoSubtitleService: ObservableObject {
 
             var req = URLRequest(url: endpoint)
             req.httpMethod = "POST"
-            req.timeoutInterval = 35
+            req.timeoutInterval = 40
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             let payload: [String: Any] = [
                 "contents": [
@@ -361,7 +366,6 @@ final class VideoSubtitleService: ObservableObject {
                     ]
                 ],
                 "generationConfig": [
-                    "temperature": 0.1,
                     "responseMimeType": "application/json"
                 ]
             ]
@@ -387,31 +391,54 @@ final class VideoSubtitleService: ObservableObject {
         }
     }
 
-    /// Exports just the `.m4a` audio track on-device (tiny ~300KB file); falls back to small MP4 download if needed.
+    /// Downloads direct MP4s locally first for reliable `.m4a` audio extraction (with MP4 fallback),
+    /// or exports directly from HLS assets.
     private static func extractAudioOrMedia(from url: URL) async throws -> (Data, String) {
-        let asset = AVURLAsset(url: url)
-        if let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) {
-            let dest = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
-            exporter.outputURL = dest
-            exporter.outputFileType = .m4a
-            exporter.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: 120, preferredTimescale: 600))
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                exporter.exportAsynchronously { cont.resume() }
-            }
-            defer { try? FileManager.default.removeItem(at: dest) }
-            if exporter.status == .completed, let data = try? Data(contentsOf: dest), !data.isEmpty {
-                return (data, "audio/mp4")
-            }
-        }
+        let isMP4 = url.pathExtension.lowercased() == "mp4" || url.absoluteString.lowercased().contains(".mp4")
+        if isMP4 {
+            let (tmp, _) = try await URLSession.shared.download(from: url)
+            let localMP4 = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+            try? FileManager.default.removeItem(at: localMP4)
+            try FileManager.default.moveItem(at: tmp, to: localMP4)
+            defer { try? FileManager.default.removeItem(at: localMP4) }
 
-        // Fallback for direct MP4 files when M4A export isn't supported.
-        if url.pathExtension.lowercased() == "mp4" {
-            let (data, _) = try await URLSession.shared.data(from: url)
-            if !data.isEmpty && data.count <= 14 * 1024 * 1024 {
-                return (data, "video/mp4")
+            if let m4a = await exportM4A(from: AVURLAsset(url: localMP4)) {
+                return (m4a, "audio/mp4")
             }
+            if let mp4Data = try? Data(contentsOf: localMP4), !mp4Data.isEmpty, mp4Data.count <= 14 * 1024 * 1024 {
+                return (mp4Data, "video/mp4")
+            }
+        } else if let m4a = await exportM4A(from: AVURLAsset(url: url)) {
+            return (m4a, "audio/mp4")
         }
         throw AppError(message: "Couldn't extract audio for subtitles")
+    }
+
+    private static func exportM4A(from asset: AVURLAsset) async -> Data? {
+        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else { return nil }
+        let dest = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
+        exporter.outputURL = dest
+        exporter.outputFileType = .m4a
+        exporter.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: 120, preferredTimescale: 600))
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            exporter.exportAsynchronously { cont.resume() }
+        }
+        defer { try? FileManager.default.removeItem(at: dest) }
+        guard exporter.status == .completed, let data = try? Data(contentsOf: dest), !data.isEmpty else { return nil }
+        return data
+    }
+
+    private static func parseSeconds(_ value: Any?) -> Double? {
+        if let d = value as? Double { return d }
+        if let n = value as? NSNumber { return n.doubleValue }
+        if let s = value as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let d = Double(trimmed) { return d }
+            let parts = trimmed.split(separator: ":").compactMap { Double($0) }
+            if parts.count == 2 { return parts[0] * 60 + parts[1] }
+            if parts.count == 3 { return parts[0] * 3600 + parts[1] * 60 + parts[2] }
+        }
+        return nil
     }
 
     private static func parseCues(_ raw: String) -> [SubtitleCue] {
@@ -426,12 +453,26 @@ final class VideoSubtitleService: ObservableObject {
             s = s.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         guard let data = s.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([SubtitleCue].self, from: data) else {
+              let json = try? JSONSerialization.jsonObject(with: data) else {
             return []
         }
-        return decoded
-            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.end > $0.start }
-            .sorted { $0.start < $1.start }
+        let items: [[String: Any]]
+        if let arr = json as? [[String: Any]] {
+            items = arr
+        } else if let dict = json as? [String: Any],
+                  let arr = (dict["cues"] as? [[String: Any]]) ?? (dict["subtitles"] as? [[String: Any]]) ?? (dict["items"] as? [[String: Any]]) {
+            items = arr
+        } else {
+            return []
+        }
+        return items.compactMap { obj in
+            guard let start = parseSeconds(obj["start"]),
+                  let end = parseSeconds(obj["end"]),
+                  let text = (obj["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty, end > start else { return nil }
+            return SubtitleCue(start: start, end: end, text: text)
+        }
+        .sorted { $0.start < $1.start }
     }
 
     private static func cacheURL(for url: URL) -> URL? {
@@ -442,12 +483,13 @@ final class VideoSubtitleService: ObservableObject {
 
     private static func readDiskCache(for url: URL) -> [SubtitleCue]? {
         guard let u = cacheURL(for: url), let d = try? Data(contentsOf: u),
-              let cues = try? JSONDecoder().decode([SubtitleCue].self, from: d) else { return nil }
+              let cues = try? JSONDecoder().decode([SubtitleCue].self, from: d),
+              !cues.isEmpty else { return nil }
         return cues
     }
 
     private static func writeDiskCache(_ cues: [SubtitleCue], for url: URL) {
-        guard let u = cacheURL(for: url), let d = try? JSONEncoder().encode(cues) else { return }
+        guard !cues.isEmpty, let u = cacheURL(for: url), let d = try? JSONEncoder().encode(cues) else { return }
         try? d.write(to: u, options: .atomic)
     }
 }

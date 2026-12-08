@@ -781,6 +781,20 @@ private struct SubtitleOverlay: View {
                 .padding(.horizontal, 9).padding(.vertical, 4)
                 .background(Color.black.opacity(0.6), in: Capsule())
                 .allowsHitTesting(false)
+            } else if let err = subs.errors[video.url] {
+                Button { subs.retrySubtitles(for: video) } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                        Text(err)
+                            .lineLimit(1)
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(Color.black.opacity(0.65), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 12)
             }
         }
     }
