@@ -7,7 +7,7 @@ enum XError: Error, LocalizedError {
         switch self {
         case .actionFailed(let why): return "Twitter action failed (\(why))"
         case .badResponse: return "Unexpected response from Twitter"
-        case .timeout: return "Timed out waiting for Twitter. Are you signed in?"
+        case .timeout: return "Timed out waiting for Twitter. Try again."
         case .notLoggedIn: return "Not signed in to Twitter. Connect it in Settings (profile tab)."
         }
     }

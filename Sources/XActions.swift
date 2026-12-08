@@ -83,13 +83,13 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private func handleCapture(url: String, body: String) {
         if url.contains("/TweetDetail") {
             handleDetail(url: url, body: body)
-        } else if url.contains("/SearchTimeline") {
+        } else if url.contains("/Search") {
             handleSearch(body: body)
-        } else if url.contains("/UserByScreenName") {
+        } else if url.contains("/UserByScreenName") || url.contains("/UserByRestId") {
             if let u = XTimelineParser.parseUserByScreenName(Data(body.utf8)) {
                 capturedProfile = u
             }
-        } else if url.contains("/UserTweets") {
+        } else if url.contains("/UserTweets") || url.contains("/UserHighlights") {
             handleUserTweets(body: body)
         }
     }
@@ -110,7 +110,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     }
 
     private func handleSearch(body: String) {
-        guard searchCont != nil, body.contains("search_timeline") else { return }
+        guard searchCont != nil, (body.contains("search_timeline") || body.contains("instructions")) else { return }
         let parsed = XTimelineParser.parseSearch(Data(body.utf8))
         finishSearch(parsed)
     }
@@ -199,10 +199,26 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 self.profileToken = token
                 self.profileCont = cont
                 trigger()
+                // Nudge past sensitive-profile interstitials or lazy timeline triggers if needed.
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    guard let self, self.profileToken == token, self.profileCont != nil else { return }
+                    self.webView.evaluateJavaScript("""
+                    (function(){
+                      const btn = document.querySelector('[data-testid="empty_state_button_text"]');
+                      if (btn) btn.click();
+                      window.scrollBy(0, 200);
+                    })();
+                    """, completionHandler: nil)
+                }
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                     guard let self, self.profileToken == token else { return }
-                    self.finishProfile(nil)
+                    if let prof = self.capturedProfile {
+                        self.finishProfile((prof, []))
+                    } else {
+                        self.finishProfile(nil)
+                    }
                 }
             }
         } onCancel: {
@@ -216,7 +232,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private static let detailHook = """
     (function(){
       const post = (url, body) => window.webkit.messageHandlers.xdetail.postMessage({url: url, body: body});
-      const wanted = u => /\\/graphql\\/[^/]+\\/(TweetDetail|SearchTimeline|UserTweets|UserByScreenName)/.test(u || '');
+      const wanted = u => /\\/graphql\\/[^/]+\\/(TweetDetail|Search|User|Profile)/i.test(u || '');
       const of = window.fetch;
       window.fetch = async function(...args) {
         const res = await of.apply(this, args);
@@ -239,6 +255,11 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         let host = webView.url?.host?.lowercased() ?? ""
         let path = webView.url?.path.lowercased() ?? ""
         return host.hasSuffix("x.com") && !path.contains("/login")
+    }
+
+    private func freshLoad(_ url: URL) {
+        let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        webView.load(req)
     }
 
     /// Loads the tweet's page and returns the parents and replies X's own JS fetched for it.
@@ -268,8 +289,8 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         }
 
         // Fallback / cold load: load the URL directly and return the instant TweetDetail arrives.
-        let loadResult = await waitForDetail(focalID: id, timeout: 14.0) {
-            self.webView.load(URLRequest(url: statusURL))
+        let loadResult = await waitForDetail(focalID: id, timeout: 24.0) {
+            self.freshLoad(statusURL)
         }
         try Task.checkCancellation()
         if let loadResult { return loadResult }
@@ -318,8 +339,8 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             try Task.checkCancellation()
         }
 
-        let loadResult = await waitForSearch(timeout: 14.0) {
-            self.webView.load(URLRequest(url: url))
+        let loadResult = await waitForSearch(timeout: 24.0) {
+            self.freshLoad(url)
         }
         try Task.checkCancellation()
         if let loadResult { return loadResult }
@@ -354,8 +375,8 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             try Task.checkCancellation()
         }
 
-        let loadResult = await waitForProfile(timeout: 14.0) {
-            self.webView.load(URLRequest(url: url))
+        let loadResult = await waitForProfile(timeout: 24.0) {
+            self.freshLoad(url)
         }
         try Task.checkCancellation()
         if let loadResult { return loadResult }
