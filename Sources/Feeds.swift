@@ -122,6 +122,7 @@ final class FeedStore: ObservableObject {
         didSet { UserDefaults.standard.set(recentSearches, forKey: "search.recent") }
     }
     @Published private(set) var profiles: [String: UserProfile] = [:]
+    @Published private(set) var bookmarks: [Post] = []
 
     private var searchTask: Task<Void, Never>?
     private var suggestTask: Task<Void, Never>?
@@ -133,6 +134,7 @@ final class FeedStore: ObservableObject {
     init() {
         xConnected = XSession.load() != nil
         recentSearches = UserDefaults.standard.stringArray(forKey: "search.recent") ?? []
+        bookmarks = Self.readBookmarks()
     }
 
     func bootstrap() async {
@@ -711,6 +713,7 @@ final class FeedStore: ObservableObject {
         for (k, s) in states where k != "quoted" {
             if let p = s.posts.first(where: { $0.id == id }) { return p }
         }
+        if let b = bookmarks.first(where: { $0.id == id }) { return b }
         return states["quoted"]?.posts.first(where: { $0.id == id })
     }
 
@@ -725,6 +728,45 @@ final class FeedStore: ObservableObject {
                 states[k] = s
             }
         }
+        if let bi = bookmarks.firstIndex(where: { $0.id == id }) {
+            body(&bookmarks[bi])
+            Self.writeBookmarks(bookmarks)
+        }
+    }
+
+    // MARK: Bookmarks (local, cross-network)
+
+    func isBookmarked(_ p: Post) -> Bool {
+        bookmarks.contains { $0.id == p.id }
+    }
+
+    func toggleBookmark(_ p: Post) {
+        let cur = post(id: p.id) ?? p
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if let idx = bookmarks.firstIndex(where: { $0.id == cur.id }) {
+            bookmarks.remove(at: idx)
+            toast = "Removed from Bookmarks"
+        } else {
+            bookmarks.insert(cur, at: 0)
+            toast = "Saved to Bookmarks"
+        }
+        Self.writeBookmarks(bookmarks)
+    }
+
+    private static func bookmarksURL() -> URL? {
+        guard let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
+        return dir.appendingPathComponent("bookmarks.json")
+    }
+
+    private static func readBookmarks() -> [Post] {
+        guard let u = bookmarksURL(), let d = try? Data(contentsOf: u),
+              let posts = try? JSONDecoder().decode([Post].self, from: d) else { return [] }
+        return posts
+    }
+
+    private static func writeBookmarks(_ posts: [Post]) {
+        guard let u = bookmarksURL(), let d = try? JSONEncoder().encode(posts) else { return }
+        try? d.write(to: u, options: .atomic)
     }
 
     func loadThread(_ post: Post) async {

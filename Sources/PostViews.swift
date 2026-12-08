@@ -26,6 +26,7 @@ struct PostRow: View {
                         Text(linkified(post.text))
                             .font(.body)
                             .fixedSize(horizontal: false, vertical: true)
+                        PostTranslationView(post: post, showWhenForeignOnly: true)
                     }
                     if !post.images.isEmpty {
                         ImageGrid(urls: post.images, ratio: post.imageRatio).padding(.top, 2)
@@ -82,20 +83,24 @@ struct NetworkBadge: View {
 
 // MARK: - Actions
 
-/// Reply / repost / like / share / more. Equal-width columns so rows line up.
+/// Reply / repost / like / share / more. Equal-width columns so rows line up,
+/// with Menus scoped strictly to their icon/label so stray touches never pop them open.
 struct PostActions: View {
     let post: Post
     var onReply: () -> Void = {}
     @EnvironmentObject var store: FeedStore
     @EnvironmentObject var theme: Theme
+    @State private var showAppleTranslate = false
 
     var body: some View {
+        let bookmarked = store.isBookmarked(post)
         HStack(spacing: 0) {
             Button(action: onReply) {
                 ActionLabel(icon: "bubble.left", count: post.replyCount, active: false, color: theme.accent)
             }
             .tint(Color.secondary)
-            .column()
+
+            Spacer(minLength: 8)
 
             Menu {
                 Button {
@@ -107,7 +112,8 @@ struct PostActions: View {
                 ActionLabel(icon: "arrow.2.squarepath", count: post.repostCount, active: post.reposted, color: .green)
             }
             .tint(post.reposted ? Color.green : Color.secondary)
-            .column()
+
+            Spacer(minLength: 8)
 
             Button {
                 Task { await store.toggleLike(post) }
@@ -116,20 +122,46 @@ struct PostActions: View {
                             active: post.liked, color: .pink)
             }
             .tint(post.liked ? Color.pink : Color.secondary)
-            .column()
 
-            Group {
-                if let url = post.url {
-                    ShareLink(item: url) { Image(systemName: "square.and.arrow.up").frame(width: 20) }
-                } else {
-                    Color.clear.frame(width: 20, height: 1)
-                }
+            Spacer(minLength: 8)
+
+            Button {
+                store.toggleBookmark(post)
+            } label: {
+                Image(systemName: bookmarked ? "bookmark.fill" : "bookmark")
+                    .foregroundStyle(bookmarked ? theme.accent : Color.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
             }
-            .tint(Color.secondary)
-            .column()
+            .tint(bookmarked ? theme.accent : Color.secondary)
+            .accessibilityLabel(bookmarked ? "Remove bookmark" : "Bookmark")
+
+            Spacer(minLength: 8)
+
+            if let url = post.url {
+                ShareLink(item: url) {
+                    Image(systemName: "square.and.arrow.up")
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .tint(Color.secondary)
+            } else {
+                Color.clear.frame(width: 24, height: 1)
+            }
+
+            Spacer(minLength: 8)
 
             Menu {
                 if !post.text.isEmpty {
+                    Button {
+                        if Translator.shared.hasGeminiKey {
+                            Task { await Translator.shared.translateGemini(postID: post.id, text: post.text) }
+                        } else {
+                            showAppleTranslate = true
+                        }
+                    } label: {
+                        Label("Translate", systemImage: "translate")
+                    }
                     Button {
                         UIPasteboard.general.string = post.text
                         store.toast = "Copied text"
@@ -147,13 +179,15 @@ struct PostActions: View {
                     Link(destination: url) { Label("Open original", systemImage: "safari") }
                 }
             } label: {
-                Image(systemName: "ellipsis").frame(width: 20)
+                Image(systemName: "ellipsis")
+                    .frame(width: 28, height: 24)
+                    .contentShape(Rectangle())
             }
             .tint(Color.secondary)
-            .column()
         }
         .font(.footnote)
         .buttonStyle(.borderless)
+        .modifier(AppleTranslationSheetModifier(isPresented: $showAppleTranslate, text: post.text))
     }
 }
 
@@ -166,17 +200,18 @@ private struct ActionLabel: View {
     var body: some View {
         HStack(spacing: 4) {
             Image(systemName: icon).frame(width: 18)
-            Text(compact(count))
-                .monospacedDigit()
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+            let label = compact(count)
+            if !label.isEmpty {
+                Text(label)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize()
+            }
         }
         .foregroundStyle(active ? color : Color.secondary)
+        .frame(minHeight: 24)
+        .contentShape(Rectangle())
     }
-}
-
-private extension View {
-    func column() -> some View { frame(maxWidth: .infinity, alignment: .leading) }
 }
 
 // MARK: - Images
@@ -242,8 +277,16 @@ func shortAge(_ d: Date) -> String {
 
 func compact(_ n: Int) -> String {
     if n <= 0 { return "" }
-    if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
-    if n >= 1_000 { return String(format: "%.1fK", Double(n) / 1_000) }
+    if n >= 1_000_000 {
+        let v = Double(n) / 1_000_000
+        return v >= 100 ? "\(Int(v))M" : String(format: "%.1fM", v).replacingOccurrences(of: ".0M", with: "M")
+    }
+    if n >= 100_000 {
+        return "\(n / 1_000)K"
+    }
+    if n >= 1_000 {
+        return String(format: "%.1fK", Double(n) / 1_000).replacingOccurrences(of: ".0K", with: "K")
+    }
     return "\(n)"
 }
 

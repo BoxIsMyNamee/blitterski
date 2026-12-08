@@ -60,6 +60,7 @@ struct PostDetailView: View {
                             Text(linkified(post.text))
                                 .font(.title3)
                                 .fixedSize(horizontal: false, vertical: true)
+                            PostTranslationView(post: post, showWhenForeignOnly: true)
                         }
                         if !post.images.isEmpty { ImageGrid(urls: post.images, ratio: post.imageRatio) }
                         ForEach(post.videos) { InlineVideo(video: $0) }

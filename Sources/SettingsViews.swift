@@ -33,6 +33,19 @@ struct SettingsView: View {
                 }
                 Section("Feeds") {
                     NavigationLink("Choose feeds") { FeedSettingsView() }
+                    NavigationLink {
+                        BookmarksView()
+                    } label: {
+                        HStack {
+                            Label("Bookmarks", systemImage: "bookmark")
+                            Spacer()
+                            if !store.bookmarks.isEmpty {
+                                Text("\(store.bookmarks.count)")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                 }
                 Section("Appearance") {
                     NavigationLink {
@@ -45,15 +58,114 @@ struct SettingsView: View {
                         }
                     }
                 }
+                Section("Translation") {
+                    NavigationLink {
+                        TranslationSettingsView()
+                    } label: {
+                        HStack {
+                            Label("Translate posts", systemImage: "translate")
+                            Spacer()
+                            Text(Translator.shared.hasGeminiKey ? "Gemini" : "Apple")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 Section("About") {
                     Text("Personal client. Not affiliated with or endorsed by Twitter/X or Bluesky.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("Settings")
+            .navigationDestination(for: PostRoute.self) { PostDetailView(route: $0).toolbar(.hidden, for: .tabBar) }
             .sheet(isPresented: $showXLogin) { XLoginSheet() }
             .sheet(isPresented: $showBskyLogin) { BskyLoginSheet() }
         }
+    }
+}
+
+struct BookmarksView: View {
+    @EnvironmentObject var store: FeedStore
+    @State private var selected: PostRoute?
+    @State private var showDetail = false
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                if store.bookmarks.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "bookmark")
+                            .font(.largeTitle)
+                            .foregroundStyle(.secondary.opacity(0.6))
+                        Text("No bookmarks yet")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 70)
+                }
+                ForEach(store.bookmarks) { p in
+                    SwipeRow(liked: p.liked,
+                             onLike: { Task { await store.toggleLike(p) } }) {
+                        PostRow(post: p,
+                                onOpen: { selected = PostRoute(postID: p.id, focusReply: false); showDetail = true },
+                                onReply: { selected = PostRoute(postID: p.id, focusReply: true); showDetail = true })
+                            .padding(EdgeInsets(top: 12, leading: 14, bottom: 10, trailing: 14))
+                    }
+                    Divider()
+                }
+            }
+        }
+        .navigationTitle("Bookmarks")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(isPresented: $showDetail) {
+            if let route = selected {
+                PostDetailView(route: route).toolbar(.hidden, for: .tabBar)
+            }
+        }
+    }
+}
+
+struct TranslationSettingsView: View {
+    @ObservedObject private var translator = Translator.shared
+    @State private var draft = ""
+    @State private var savedNote = false
+
+    var body: some View {
+        Form {
+            Section {
+                SecureField("Gemini AI Studio API key", text: $draft)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                HStack {
+                    Button("Save key") {
+                        translator.apiKey = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        savedNote = true
+                    }
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Spacer()
+                    if translator.hasGeminiKey {
+                        Button("Clear key", role: .destructive) {
+                            draft = ""
+                            translator.apiKey = ""
+                            savedNote = false
+                        }
+                    }
+                }
+                if savedNote {
+                    Text("Saved! Posts will translate inline with Gemini 2.5 Flash.")
+                        .font(.footnote)
+                        .foregroundStyle(.green)
+                }
+            } header: {
+                Text("Gemini API Key (Optional)")
+            } footer: {
+                Text("Without a key, Blitterski uses Apple's built-in on-device Translate. With your Gemini AI Studio key, posts translate inline with better slang, memes, and context. Stored only on this device.")
+            }
+        }
+        .navigationTitle("Translation")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { draft = translator.apiKey }
     }
 }
 
