@@ -299,6 +299,9 @@ struct FeedSettingsView: View {
 
             Section {
                 ForEach(config.combinedCandidates) { f in
+                    let display = config.title(f)
+                    let renamed = display != f.title
+                    let subtitleParts = [renamed ? f.title : nil, f.creatorHandle.map { "@\($0)" }].compactMap { $0 }
                     Toggle(isOn: Binding(
                         get: { config.combined.contains(f.id) },
                         set: { on in
@@ -306,9 +309,9 @@ struct FeedSettingsView: View {
                             Task { await store.refresh(.combined) }
                         })) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(config.title(f))
-                            if let handle = f.creatorHandle {
-                                Text("@\(handle)")
+                            Text(display)
+                            if !subtitleParts.isEmpty {
+                                Text(subtitleParts.joined(separator: " · "))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -462,9 +465,18 @@ private struct FindBlueskyFeedView: View {
                             }
                             Spacer()
                             if inCombined {
-                                Label("In Combined", systemImage: "checkmark.circle.fill")
+                                Button {
+                                    config.combined.remove(feed.id)
+                                    Task { await store.refresh(.combined) }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "checkmark.circle.fill")
+                                        Text("In Combined")
+                                    }
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.green)
+                                }
+                                .buttonStyle(.plain)
                             } else {
                                 Button(alreadyAdded ? "Add to Combined" : "Add") {
                                     config.mergeExtra([feed])

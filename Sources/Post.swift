@@ -33,6 +33,8 @@ struct Post: Identifiable, Hashable, Codable {
     var rootCID: String? = nil
     var isReply: Bool = false
     var linkPreview: LinkPreview? = nil
+    var bskyFeedContext: String? = nil
+    var bskyFeedURI: String? = nil
 }
 
 struct LinkPreview: Hashable, Codable {

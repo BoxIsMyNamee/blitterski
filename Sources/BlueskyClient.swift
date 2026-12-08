@@ -29,6 +29,7 @@ struct BskyFeedResponse: Decodable {
 struct BskyFeedItem: Decodable {
     let post: BskyPost
     let reason: BskyReason?
+    let feedContext: String?
 }
 
 struct BskyReason: Decodable {
@@ -230,7 +231,7 @@ actor BlueskyClient {
     func feed(uri: String, cursor: String?) async throws -> (posts: [Post], cursor: String?) {
         var q = [URLQueryItem(name: "feed", value: uri), URLQueryItem(name: "limit", value: "40")]
         if let cursor { q.append(URLQueryItem(name: "cursor", value: cursor)) }
-        return try BlueskyClient.decodeFeed(try await get("app.bsky.feed.getFeed", q))
+        return try BlueskyClient.decodeFeed(try await get("app.bsky.feed.getFeed", q), feedURI: uri)
     }
 
     func search(query: String, sort: String = "top") async throws -> [Post] {
@@ -588,13 +589,43 @@ actor BlueskyClient {
         throw BskyError.badResponse
     }
 
-    private func send(_ method: String, _ body: [String: Any]) async throws -> Data {
+    private var generatorServiceDIDs: [String: String] = [:]
+
+    /// Sends "Show more like this" (`requestMore`) or "Show less like this" (`requestLess`)
+    /// to Bluesky (routed via `atproto-proxy` to the feed generator when the post came from a custom feed).
+    func sendInteraction(postURI: String, more: Bool, feedContext: String?, feedURI: String?) async throws {
+        var item: [String: Any] = [
+            "item": postURI,
+            "event": more ? "app.bsky.feed.defs#requestMore" : "app.bsky.feed.defs#requestLess"
+        ]
+        if let feedContext, !feedContext.isEmpty {
+            item["feedContext"] = feedContext
+        }
+        var proxyHeader: String? = nil
+        if let feedURI, !feedURI.isEmpty {
+            if let cached = generatorServiceDIDs[feedURI] {
+                proxyHeader = "\(cached)#bsky_fg"
+            } else if let data = try? await get("app.bsky.feed.getFeedGenerator", [URLQueryItem(name: "feed", value: feedURI)]),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let view = obj["view"] as? [String: Any],
+                      let serviceDid = view["did"] as? String, !serviceDid.isEmpty {
+                generatorServiceDIDs[feedURI] = serviceDid
+                proxyHeader = "\(serviceDid)#bsky_fg"
+            }
+        }
+        _ = try await send("app.bsky.feed.sendInteractions", ["interactions": [item]], proxy: proxyHeader)
+    }
+
+    private func send(_ method: String, _ body: [String: Any], proxy: String? = nil) async throws -> Data {
         for attempt in 0..<2 {
             guard let s = session else { throw BskyError.notLoggedIn }
             var req = URLRequest(url: URL(string: base + method)!)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("Bearer \(s.accessJwt)", forHTTPHeaderField: "Authorization")
+            if let proxy {
+                req.setValue(proxy, forHTTPHeaderField: "atproto-proxy")
+            }
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -626,16 +657,19 @@ actor BlueskyClient {
 
     // MARK: Mapping
 
-    static func decodeFeed(_ data: Data) throws -> (posts: [Post], cursor: String?) {
+    static func decodeFeed(_ data: Data, feedURI: String? = nil) throws -> (posts: [Post], cursor: String?) {
         let r = try JSONDecoder().decode(BskyFeedResponse.self, from: data)
         let posts = r.feed.map { item -> Post in
             let by = item.reason?.by
-            return map(item.post, repostedBy: by.map { $0.displayName ?? $0.handle })
+            return map(item.post,
+                       repostedBy: by.map { $0.displayName ?? $0.handle },
+                       feedContext: item.feedContext,
+                       feedURI: feedURI)
         }
         return (posts, r.cursor)
     }
 
-    static func map(_ p: BskyPost, repostedBy: String?) -> Post {
+    static func map(_ p: BskyPost, repostedBy: String?, feedContext: String? = nil, feedURI: String? = nil) -> Post {
         let rkey = p.uri.split(separator: "/").last.map(String.init) ?? ""
         let name = (p.author.displayName?.isEmpty == false) ? p.author.displayName! : p.author.handle
         let fullText = expandFacets(p.record.text ?? "", facets: p.record.facets)
@@ -655,7 +689,9 @@ actor BlueskyClient {
                     rootURI: p.record.reply?.root.uri ?? p.uri,
                     rootCID: p.record.reply?.root.cid ?? p.cid,
                     isReply: p.record.reply != nil,
-                    linkPreview: externalLink(p.embed))
+                    linkPreview: externalLink(p.embed),
+                    bskyFeedContext: feedContext,
+                    bskyFeedURI: feedURI)
     }
 
     private static func externalLink(_ e: BskyEmbed?) -> LinkPreview? {

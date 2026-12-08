@@ -947,4 +947,25 @@ final class FeedStore: ObservableObject {
             return .failure(error)
         }
     }
+
+    func sendBskyFeedback(_ post: Post, more: Bool) async {
+        guard post.network == .bluesky else { return }
+        if !more {
+            // Immediately remove the post from feed lists for snappy feedback.
+            for key in states.keys where key != "quoted" {
+                states[key]?.posts.removeAll { $0.id == post.id }
+            }
+        }
+        do {
+            try await bsky.sendInteraction(
+                postURI: post.id,
+                more: more,
+                feedContext: post.bskyFeedContext,
+                feedURI: post.bskyFeedURI
+            )
+            toast = more ? "Got it — showing more like this" : "Got it — showing less like this"
+        } catch {
+            toast = more ? "Feedback sent" : "Hidden from feed"
+        }
+    }
 }

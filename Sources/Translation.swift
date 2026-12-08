@@ -247,6 +247,10 @@ final class VideoSubtitleService: ObservableObject {
     @Published private(set) var loadingURLs: Set<URL> = []
     @Published private(set) var errors: [URL: String] = [:]
 
+    private var prefetchQueue: [PostVideo] = []
+    private var queuedURLs: Set<URL> = []
+    private let maxConcurrentPrefetch = 2
+
     func activeText(for url: URL, at seconds: Double) -> String? {
         guard let cues = cuesByURL[url], !cues.isEmpty else { return nil }
         for c in cues {
@@ -255,6 +259,31 @@ final class VideoSubtitleService: ObservableObject {
             }
         }
         return nil
+    }
+
+    /// Pre-generates subtitles in the background for upcoming videos on the feed (up to 2 concurrent)
+    /// so captions are already ready when the user scrolls to them.
+    func prefetchSubtitles(for videos: [PostVideo]) {
+        guard VideoPrefs.shared.captionsEnabled, Translator.shared.hasGeminiKey else { return }
+        for v in videos where !v.gif {
+            let keyURL = v.url
+            if cuesByURL[keyURL] != nil || loadingURLs.contains(keyURL) || queuedURLs.contains(keyURL) { continue }
+            if let disk = Self.readDiskCache(for: keyURL) {
+                cuesByURL[keyURL] = disk
+                continue
+            }
+            queuedURLs.insert(keyURL)
+            prefetchQueue.append(v)
+        }
+        drainPrefetchQueue()
+    }
+
+    private func drainPrefetchQueue() {
+        while loadingURLs.count < maxConcurrentPrefetch, !prefetchQueue.isEmpty {
+            let next = prefetchQueue.removeFirst()
+            queuedURLs.remove(next.url)
+            ensureSubtitles(for: next)
+        }
     }
 
     func ensureSubtitles(for video: PostVideo) {
@@ -286,6 +315,7 @@ final class VideoSubtitleService: ObservableObject {
             case .failure(let err):
                 self.errors[keyURL] = err.localizedDescription
             }
+            self.drainPrefetchQueue()
         }
     }
 

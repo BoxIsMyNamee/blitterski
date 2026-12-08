@@ -177,9 +177,12 @@ final class VideoPlayerModel: ObservableObject {
     private var activeURL: URL
     private var triedFallback = false
     private var userPaused = false
+    private var pausedForBackground = false
+    private var activeOwnerID: UUID?
     private var bag = Set<AnyCancellable>()
     private var itemBag = Set<AnyCancellable>()
     private var itemObservers: [NSObjectProtocol] = []
+    private var sessionObserver: NSObjectProtocol?
     private var timeObserver: Any?
     private var loadWatchdog: DispatchWorkItem?
     private var pipController: AVPictureInPictureController?
@@ -191,6 +194,7 @@ final class VideoPlayerModel: ObservableObject {
         self.activeURL = url
 
         player.actionAtItemEnd = .none
+        player.automaticallyWaitsToMinimizeStalling = true
         player.isMuted = VideoPrefs.shared.muted
         player.volume = VideoPrefs.shared.volume
 
@@ -227,6 +231,19 @@ final class VideoPlayerModel: ObservableObject {
             }
             .store(in: &bag)
 
+        sessionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self,
+                  let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+            if type == .ended, !self.userPaused, !self.pausedForBackground, self.activeOwnerID != nil {
+                self.startPlayback()
+            }
+        }
+
         let interval = CMTime(seconds: 0.15, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             guard let self, !self.isScrubbing else { return }
@@ -248,24 +265,15 @@ final class VideoPlayerModel: ObservableObject {
         itemBag.removeAll()
     }
 
-    private var isHLS: Bool {
-        let ext = activeURL.pathExtension.lowercased()
-        return ext == "m3u8" || activeURL.absoluteString.lowercased().contains(".m3u8")
-    }
-
     private func startPlayback() {
-        guard !userPaused else { return }
+        guard !userPaused, !pausedForBackground else { return }
         // Re-apply audio session so hidden WKWebViews can't silence unmuted videos after launch.
         if !VideoPrefs.shared.muted {
             VideoPrefs.shared.applySession()
         }
         player.isMuted = VideoPrefs.shared.muted
         player.volume = VideoPrefs.shared.volume
-        if isHLS {
-            player.play()
-        } else {
-            player.playImmediately(atRate: 1.0)
-        }
+        player.play()
     }
 
     private func loadItem(url: URL) {
@@ -276,7 +284,7 @@ final class VideoPlayerModel: ObservableObject {
         isBuffering = true
         isReady = false
 
-        player.automaticallyWaitsToMinimizeStalling = isHLS
+        player.automaticallyWaitsToMinimizeStalling = true
         let item = AVPlayerItem(url: url)
 
         item.publisher(for: \.status)
@@ -290,7 +298,9 @@ final class VideoPlayerModel: ObservableObject {
                     self.isReady = true
                     let d = item.duration.seconds
                     if d.isFinite && d > 0 { self.duration = d }
-                    self.startPlayback()
+                    if self.activeOwnerID != nil {
+                        self.startPlayback()
+                    }
                 case .failed:
                     self.handleLoadFailure(item.error?.localizedDescription)
                 default:
@@ -320,10 +330,10 @@ final class VideoPlayerModel: ObservableObject {
             self?.handleLoadFailure(err?.localizedDescription)
         })
         itemObservers.append(nc.addObserver(forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main) { [weak self] _ in
-            guard let self, !self.userPaused else { return }
+            guard let self, !self.userPaused, !self.pausedForBackground else { return }
             self.isBuffering = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                guard let self, !self.userPaused, !self.failed else { return }
+                guard let self, !self.userPaused, !self.pausedForBackground, !self.failed else { return }
                 self.startPlayback()
             }
         })
@@ -352,8 +362,38 @@ final class VideoPlayerModel: ObservableObject {
         isPlaying = false
     }
 
+    /// Claims active playback ownership for a view (feed row, detail view, or fullscreen viewer).
+    /// Prevents a departing view's delayed `onDisappear` from freezing a newly appeared view's playback.
+    func claimPlayback(owner: UUID) {
+        activeOwnerID = owner
+        pausedForBackground = false
+        play()
+    }
+
+    /// Releases playback only if `owner` is still the active owner (no-op if another view took over).
+    func releasePlayback(owner: UUID) {
+        guard activeOwnerID == owner, !isPiPActive else { return }
+        activeOwnerID = nil
+        player.pause()
+    }
+
+    func pauseForBackground() {
+        guard !isPiPActive else { return }
+        pausedForBackground = true
+        player.pause()
+    }
+
+    func resumeFromBackground() {
+        guard pausedForBackground else { return }
+        pausedForBackground = false
+        if activeOwnerID != nil && !userPaused {
+            startPlayback()
+        }
+    }
+
     func play() {
         userPaused = false
+        pausedForBackground = false
         if failed {
             triedFallback = false
             loadItem(url: primaryURL)
@@ -376,6 +416,7 @@ final class VideoPlayerModel: ObservableObject {
 
     func retry() {
         userPaused = false
+        pausedForBackground = false
         triedFallback = false
         loadItem(url: primaryURL)
         startPlayback()
@@ -448,6 +489,10 @@ final class VideoPlayerModel: ObservableObject {
             player.removeTimeObserver(to)
             timeObserver = nil
         }
+        if let so = sessionObserver {
+            NotificationCenter.default.removeObserver(so)
+            sessionObserver = nil
+        }
         clearItemObservers()
         bag.removeAll()
         pipController = nil
@@ -459,6 +504,7 @@ final class VideoPlayerModel: ObservableObject {
     deinit {
         loadWatchdog?.cancel()
         if let to = timeObserver { player.removeTimeObserver(to) }
+        if let so = sessionObserver { NotificationCenter.default.removeObserver(so) }
         for o in itemObservers { NotificationCenter.default.removeObserver(o) }
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -738,12 +784,12 @@ struct InlineVideo: View {
 
     private var isExpanded: Bool { coordinator.fullScreenURL == video.url }
 
-    private var shouldPlayInline: Bool {
+    /// Keeps the inline `AVPlayerLayer` mounted across Control Center (`appActive`) and
+    /// `VideoViewer` transitions so it never flashes the first-frame poster underneath.
+    private var shouldMountInline: Bool {
         autoplayVideo
             && onScreen
             && mediaActive
-            && coordinator.fullScreenURL == nil
-            && coordinator.appActive
             && coordinator.activeInlineID == token
     }
 
@@ -764,8 +810,12 @@ struct InlineVideo: View {
                     } else {
                         Color.gray.opacity(0.2)
                     }
-                    if shouldPlayInline {
-                        InlinePlayerLayer(video: video, model: VideoPlayerPool.shared.model(for: video)) { r in
+                    if shouldMountInline {
+                        InlinePlayerLayer(
+                            video: video,
+                            ownerID: token,
+                            model: VideoPlayerPool.shared.model(for: video)
+                        ) { r in
                             if discoveredRatio == nil { discoveredRatio = r }
                         }
                     } else if !isExpanded && !video.gif {
@@ -780,7 +830,10 @@ struct InlineVideo: View {
             }
             .clipped()
             .contentShape(Rectangle())
-            .onTapGesture { viewing = video }
+            .onTapGesture {
+                VideoCoordinator.shared.fullScreenURL = video.url
+                viewing = video
+            }
             .overlay(alignment: .bottomLeading) {
                 if video.gif {
                     Text("GIF")
@@ -834,12 +887,14 @@ private struct ClearFullScreenBackground: ViewModifier {
     }
 }
 
-/// Attaches the shared pooled `VideoPlayerModel` inline without tearing it down on expand.
+/// Attaches the shared pooled `VideoPlayerModel` inline without tearing it down on Control Center or expand.
 private struct InlinePlayerLayer: View {
     let video: PostVideo
+    let ownerID: UUID
     @ObservedObject var model: VideoPlayerModel
     let onRatio: (CGFloat) -> Void
     @ObservedObject private var prefs = VideoPrefs.shared
+    @ObservedObject private var coordinator = VideoCoordinator.shared
 
     var body: some View {
         ZStack {
@@ -858,7 +913,7 @@ private struct InlinePlayerLayer: View {
                     .background(Color.black.opacity(0.65), in: Capsule())
                 }
                 .buttonStyle(.plain)
-            } else if model.isBuffering && !model.isPlaying {
+            } else if model.isBuffering && !model.isPlaying && coordinator.fullScreenURL == nil {
                 ProgressView()
                     .tint(.white)
                     .padding(10)
@@ -867,19 +922,36 @@ private struct InlinePlayerLayer: View {
             }
         }
         .overlay(alignment: .bottom) {
-            SubtitleOverlay(video: video, currentTime: model.currentTime, compact: true)
-                .padding(.bottom, 46)
+            if coordinator.fullScreenURL == nil {
+                SubtitleOverlay(video: video, currentTime: model.currentTime, compact: true)
+                    .padding(.bottom, 46)
+            }
         }
         .onAppear {
-            model.play()
+            if coordinator.appActive && coordinator.fullScreenURL == nil {
+                model.claimPlayback(owner: ownerID)
+            }
             if prefs.captionsEnabled && !video.gif && Translator.shared.hasGeminiKey {
                 VideoSubtitleService.shared.ensureSubtitles(for: video)
             }
         }
         .onDisappear {
-            // Only pause if not seamlessly handed off to the expanded viewer or Picture-in-Picture.
-            if VideoCoordinator.shared.fullScreenURL != video.url && !model.isPiPActive {
-                model.pause()
+            // Only pauses if no newer view (detail page, fullscreen viewer, or feed return) took ownership.
+            model.releasePlayback(owner: ownerID)
+        }
+        .onChange(of: coordinator.appActive) { active in
+            guard coordinator.fullScreenURL == nil else { return }
+            if active {
+                model.resumeFromBackground()
+                if !model.isPlaying { model.claimPlayback(owner: ownerID) }
+            } else {
+                model.pauseForBackground()
+            }
+        }
+        .onChange(of: coordinator.fullScreenURL) { url in
+            // When the expanded viewer dismisses, reclaim inline playback seamlessly without restarting.
+            if url == nil && coordinator.appActive && !model.isPiPActive {
+                model.claimPlayback(owner: ownerID)
             }
         }
         .onChange(of: model.naturalRatio) { r in
@@ -900,6 +972,8 @@ struct VideoViewer: View {
     @ObservedObject var model: VideoPlayerModel
     var keepPlayingOnDismiss: Bool = true
     @ObservedObject private var prefs = VideoPrefs.shared
+    @ObservedObject private var coordinator = VideoCoordinator.shared
+    @State private var viewerOwnerID = UUID()
     @State private var showControls = true
     @State private var hideTask: Task<Void, Never>?
     @State private var dragY: CGFloat = 0
@@ -973,7 +1047,7 @@ struct VideoViewer: View {
         .onAppear {
             VideoCoordinator.shared.fullScreenURL = video.url
             model.player.preventsDisplaySleepDuringVideoPlayback = true
-            model.play()
+            model.claimPlayback(owner: viewerOwnerID)
             if prefs.captionsEnabled && !video.gif && Translator.shared.hasGeminiKey {
                 VideoSubtitleService.shared.ensureSubtitles(for: video)
             }
@@ -986,7 +1060,14 @@ struct VideoViewer: View {
                 VideoCoordinator.shared.fullScreenURL = nil
             }
             if !keepPlayingOnDismiss && !model.isPiPActive {
-                model.pause()
+                model.releasePlayback(owner: viewerOwnerID)
+            }
+        }
+        .onChange(of: coordinator.appActive) { active in
+            if active {
+                model.resumeFromBackground()
+            } else {
+                model.pauseForBackground()
             }
         }
         .onChange(of: model.isPiPActive) { active in

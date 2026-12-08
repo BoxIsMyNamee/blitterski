@@ -290,9 +290,27 @@ struct FeedPage: View {
                 [p.avatarURL].compactMap { $0 } + p.images + p.videos.compactMap(\.poster)
             }
             await ImageLoader.shared.prefetch(urls)
+            if isActive {
+                prefetchSubtitlesAhead(from: 0, in: state.posts)
+            }
         }
         .task(id: isActive) {
             if isActive && !store.state(for: feed).loadedOnce { await store.refresh(feed) }
+            if isActive {
+                prefetchSubtitlesAhead(from: 0, in: store.state(for: feed).posts)
+            }
+        }
+    }
+
+    private func prefetchSubtitlesAhead(from index: Int, in posts: [Post]) {
+        guard VideoPrefs.shared.captionsEnabled, Translator.shared.hasGeminiKey, !posts.isEmpty else { return }
+        let end = min(posts.count, index + 16)
+        guard index < end else { return }
+        let upcomingVideos = posts[index..<end].flatMap { p in
+            p.videos + (p.quote?.videos ?? [])
+        }
+        if !upcomingVideos.isEmpty {
+            VideoSubtitleService.shared.prefetchSubtitles(for: upcomingVideos)
         }
     }
 
@@ -308,6 +326,9 @@ struct FeedPage: View {
             Divider()
         }
         .onAppear {
+            if isActive, let idx = store.state(for: feed).posts.firstIndex(where: { $0.id == p.id }) {
+                prefetchSubtitlesAhead(from: idx, in: store.state(for: feed).posts)
+            }
             if p.id == lastID { Task { await store.loadMore(feed) } }
         }
     }
