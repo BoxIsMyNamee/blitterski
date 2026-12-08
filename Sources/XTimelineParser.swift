@@ -343,6 +343,7 @@ enum XTimelineParser {
 
         let replyTo = legacy["in_reply_to_status_id_str"] as? String
         let isReply = (replyTo?.isEmpty == false)
+        let cardPreview = images.isEmpty && videos.isEmpty ? parseCard(r) : nil
 
         return Post(id: id, network: .x, authorHandle: handle, authorName: name,
                     avatarURL: avatar.flatMap(URL.init(string:)), text: text, createdAt: date,
@@ -353,7 +354,33 @@ enum XTimelineParser {
                     url: URL(string: "https://x.com/\(handle)/status/\(id)"),
                     liked: legacy["favorited"] as? Bool ?? false,
                     reposted: legacy["retweeted"] as? Bool ?? false,
-                    isReply: isReply)
+                    isReply: isReply,
+                    linkPreview: cardPreview)
+    }
+
+    private static func parseCard(_ r: [String: Any]) -> LinkPreview? {
+        guard let legacy = dig(r, ["card", "legacy"]) as? [String: Any],
+              let values = legacy["binding_values"] as? [[String: Any]] else { return nil }
+        var strings: [String: String] = [:]
+        var imageURLs: [String: String] = [:]
+        for item in values {
+            guard let k = item["key"] as? String, let v = item["value"] as? [String: Any] else { continue }
+            if let s = v["string_value"] as? String { strings[k] = s }
+            if let u = dig(v, ["image_value", "url"]) as? String { imageURLs[k] = u }
+        }
+        guard let rawURL = strings["card_url"] ?? strings["website_dest_url"] ?? (legacy["url"] as? String),
+              let url = URL(string: rawURL),
+              let title = strings["title"], !title.isEmpty else { return nil }
+        let desc = strings["description"] ?? ""
+        let thumbStr = imageURLs["summary_photo_image_large"]
+            ?? imageURLs["thumbnail_image_large"]
+            ?? imageURLs["player_image_large"]
+            ?? imageURLs["photo_image_full_size_large"]
+            ?? imageURLs["summary_photo_image"]
+            ?? imageURLs["thumbnail_image"]
+            ?? imageURLs["player_image"]
+        return LinkPreview(url: url, title: decodeEntities(title), description: decodeEntities(desc),
+                           thumb: thumbStr.flatMap(URL.init(string:)))
     }
 
     private static func displayName(of r: [String: Any]) -> String? {

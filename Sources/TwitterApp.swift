@@ -67,11 +67,10 @@ struct RootView: View {
 
     private var customRoot: some View {
         ZStack {
-            page(0) { HomeView(openSettings: { nav.tab = 4 }) }
+            page(0) { HomeView(openSettings: { nav.tab = 3 }) }
             page(1) { SearchView() }
-            page(2) { PlaceholderView(title: "Messages") }
-            page(3) { NotificationsView() }
-            page(4) { SettingsView().safeAreaInset(edge: .bottom) { Color.clear.frame(height: 84) } }
+            page(2) { NotificationsView() }
+            page(3) { SettingsView().safeAreaInset(edge: .bottom) { Color.clear.frame(height: 84) } }
         }
         .overlay(alignment: .bottom) { FloatingBars() }
     }
@@ -88,16 +87,14 @@ struct NativeRoot: View {
 
     var body: some View {
         TabView(selection: $nav.tab) {
-            HomeView(openSettings: { nav.tab = 4 })
+            HomeView(openSettings: { nav.tab = 3 })
                 .tabItem { Label("Home", systemImage: "house.fill") }.tag(0)
             SearchView()
                 .tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(1)
-            PlaceholderView(title: "Messages")
-                .tabItem { Label("Messages", systemImage: "bubble.left.and.bubble.right.fill") }.tag(2)
             NotificationsView()
-                .tabItem { Label("Alerts", systemImage: "bell.fill") }.tag(3)
+                .tabItem { Label("Alerts", systemImage: "bell.fill") }.tag(2)
             SettingsView()
-                .tabItem { Label("Me", systemImage: "person.crop.circle.fill") }.tag(4)
+                .tabItem { Label("Me", systemImage: "person.crop.circle.fill") }.tag(3)
         }
         .tabViewBottomAccessory(isEnabled: nav.tab == 0 && !nav.hideBars) { FeedAccessory() }
     }

@@ -32,6 +32,23 @@ struct Post: Identifiable, Hashable, Codable {
     var rootURI: String? = nil
     var rootCID: String? = nil
     var isReply: Bool = false
+    var linkPreview: LinkPreview? = nil
+}
+
+struct LinkPreview: Hashable, Codable {
+    let url: URL
+    let title: String
+    let description: String
+    let thumb: URL?
+
+    var host: String {
+        let h = url.host?.lowercased() ?? ""
+        return h.hasPrefix("www.") ? String(h.dropFirst(4)) : h
+    }
+
+    var isYouTube: Bool {
+        host == "youtube.com" || host == "m.youtube.com" || host == "youtu.be"
+    }
 }
 
 struct QuotedPost: Hashable, Codable {

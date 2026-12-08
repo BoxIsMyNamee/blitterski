@@ -305,30 +305,71 @@ final class FeedStore: ObservableObject {
             var blist: [Post] = []
             var newCursors: [String: String] = [:]
             if bskyHandle != nil {
+                let seenBsky = Set(Self.loadSeenBsky())
                 for f in bsrc {
                     if more && old[f.id] == nil { continue } // that source is exhausted
-                    let cur = more ? old[f.id] : nil
-                    do {
-                        let r = f.kind == .bskyTimeline
-                            ? try await bsky.timeline(cursor: cur)
-                            : try await bsky.feed(uri: f.generatorURI ?? "", cursor: cur)
-                        blist += r.posts
-                        if let c = r.cursor { newCursors[f.id] = c }
-                    } catch { errors.append(error) }
+                    var cur = more ? old[f.id] : nil
+                    var collected: [Post] = []
+                    // On fresh refresh, dig up to 3 pages deep if needed so we surface unseen Bluesky posts
+                    // instead of repeating the same top posts every restart.
+                    let maxPages = more ? 1 : 3
+                    for page in 0..<maxPages {
+                        do {
+                            let r = f.kind == .bskyTimeline
+                                ? try await bsky.timeline(cursor: cur)
+                                : try await bsky.feed(uri: f.generatorURI ?? "", cursor: cur)
+                            collected += r.posts
+                            cur = r.cursor
+                            let unseenCount = collected.filter { !$0.isReply && !seenBsky.contains($0.id) }.count
+                            if cur == nil || unseenCount >= 20 || page == maxPages - 1 { break }
+                        } catch {
+                            if page == 0 { errors.append(error) }
+                            break
+                        }
+                    }
+                    blist += collected
+                    if let c = cur { newCursors[f.id] = c }
                 }
             }
-            // Several Twitter sources take turns; Bluesky is shuffled so refreshes feel fresh.
+            // Several Twitter sources take turns; Bluesky prioritizes unseen posts (shuffled) so
+            // restarts and refreshes don't keep showing the same Bluesky posts.
             // Keep Combined focused on original posts (and reposts of them) by dropping replies.
             var xs: [Post] = []
             let longest = xlists.map(\.count).max() ?? 0
             for i in 0..<longest { for l in xlists where i < l.count { xs.append(l[i]) } }
             let cleanX = Self.unique(xs).filter { !$0.isReply }
-            let cleanB = Self.unique(blist).filter { !$0.isReply }.shuffled()
+            let uniqueB = Self.unique(blist).filter { !$0.isReply }
+            let seenBsky = Set(Self.loadSeenBsky())
+            let unseenB = uniqueB.filter { !seenBsky.contains($0.id) }.shuffled()
+            let repeatB = uniqueB.filter { seenBsky.contains($0.id) }.shuffled()
+            let cleanB = unseenB + repeatB
+            if !more {
+                Self.markSeenBsky(Array(cleanB.prefix(25).map(\.id)))
+            }
             let merged = Self.mix(cleanX, cleanB)
             if merged.isEmpty, let e = errors.first { throw e }
             let enc = (try? JSONEncoder().encode(newCursors)).flatMap { String(data: $0, encoding: .utf8) }
             return (merged, newCursors.isEmpty ? nil : enc)
         }
+    }
+
+    private static let seenBskyKey = "bsky.seen.ids"
+
+    private static func loadSeenBsky() -> [String] {
+        UserDefaults.standard.stringArray(forKey: seenBskyKey) ?? []
+    }
+
+    private static func markSeenBsky(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        var list = loadSeenBsky()
+        var set = Set(list)
+        for id in ids where set.insert(id).inserted {
+            list.append(id)
+        }
+        if list.count > 400 {
+            list = Array(list.suffix(400))
+        }
+        UserDefaults.standard.set(list, forKey: seenBskyKey)
     }
 
     private func fetchOptionalX(_ op: XOp, more: Bool) async -> ([Post], Error?) {

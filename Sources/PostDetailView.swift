@@ -52,29 +52,35 @@ struct PostDetailView: View {
                     }
                 }
 
-                VStack(alignment: .leading, spacing: 12) {
-                    authorRow(post)
-                    if !post.text.isEmpty {
-                        Text(linkified(post.text))
-                            .font(.title3)
-                            .fixedSize(horizontal: false, vertical: true)
+                SwipeRow(liked: post.liked,
+                         onLike: { Task { await store.toggleLike(post) } }) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        authorRow(post)
+                        if !post.text.isEmpty {
+                            Text(linkified(post.text))
+                                .font(.title3)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if !post.images.isEmpty { ImageGrid(urls: post.images, ratio: post.imageRatio) }
+                        ForEach(post.videos) { InlineVideo(video: $0) }
+                        if let q = post.quote { QuoteCard(quote: q) }
+                        if post.images.isEmpty && post.videos.isEmpty && post.quote == nil {
+                            PostLinkPreview(post: post)
+                        }
+                        Text(post.createdAt.formatted(date: .abbreviated, time: .shortened))
+                            .font(.footnote).foregroundStyle(.secondary)
+
+                        Divider()
+                        counts(post)
+                        Divider()
+                        PostActions(post: post, onReply: { focused = true })
+                        Divider()
+
+                        composer(post)
+                        if let error { Text(error).font(.footnote).foregroundStyle(.red) }
                     }
-                    if !post.images.isEmpty { ImageGrid(urls: post.images, ratio: post.imageRatio) }
-                    ForEach(post.videos) { InlineVideo(video: $0) }
-                    if let q = post.quote { QuoteCard(quote: q) }
-                    Text(post.createdAt.formatted(date: .abbreviated, time: .shortened))
-                        .font(.footnote).foregroundStyle(.secondary)
-
-                    Divider()
-                    counts(post)
-                    Divider()
-                    PostActions(post: post, onReply: { focused = true })
-                    Divider()
-
-                    composer(post)
-                    if let error { Text(error).font(.footnote).foregroundStyle(.red) }
+                    .padding(14)
                 }
-                .padding(14)
 
                 Divider()
 

@@ -82,11 +82,19 @@ struct BskyRatio: Decodable {
     let height: Double
 }
 
+struct BskyExternal: Decodable {
+    let uri: String?
+    let title: String?
+    let description: String?
+    let thumb: String?
+}
+
 final class BskyEmbed: Decodable {
     let images: [BskyImage]?
     let thumbnail: String?      // video poster
     let playlist: String?       // video HLS playlist
     let aspectRatio: BskyRatio? // video aspect ratio
+    let external: BskyExternal? // link preview card
     let record: BskyRecordView? // quoted post (record / recordWithMedia)
     let media: BskyEmbed?       // recordWithMedia
 }
@@ -544,7 +552,19 @@ actor BlueskyClient {
                     repostRecord: p.viewer?.repost,
                     rootURI: p.record.reply?.root.uri ?? p.uri,
                     rootCID: p.record.reply?.root.cid ?? p.cid,
-                    isReply: p.record.reply != nil)
+                    isReply: p.record.reply != nil,
+                    linkPreview: externalLink(p.embed))
+    }
+
+    private static func externalLink(_ e: BskyEmbed?) -> LinkPreview? {
+        guard let e else { return nil }
+        if let ext = e.external, let uri = ext.uri, let url = URL(string: uri) {
+            let title = (ext.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (url.host ?? uri)
+            return LinkPreview(url: url, title: title, description: ext.description ?? "",
+                               thumb: ext.thumb.flatMap(URL.init(string:)))
+        }
+        return externalLink(e.media)
     }
 
     /// Replaces truncated link spans in Bluesky post text with their full facet URIs so links work when tapped.

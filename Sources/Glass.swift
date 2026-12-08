@@ -44,8 +44,7 @@ struct FloatingBars: View {
 
     private let tabs: [(String, String)] = [
         ("house.fill", "Home"), ("magnifyingglass", "Search"),
-        ("bubble.left.and.bubble.right.fill", "Messages"), ("bell.fill", "Alerts"),
-        ("person.crop.circle.fill", "Me"),
+        ("bell.fill", "Alerts"), ("person.crop.circle.fill", "Me"),
     ]
 
     var body: some View {

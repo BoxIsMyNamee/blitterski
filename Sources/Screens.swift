@@ -497,10 +497,10 @@ struct NotificationsView: View {
             .navigationDestination(for: PostRoute.self) { PostDetailView(route: $0).toolbar(.hidden, for: .tabBar) }
         }
         .environment(\.openPost, { path.append($0) })
-        .onChange(of: path) { p in if nav.tab == 3 { nav.hideBars = !p.isEmpty } }
-        .onChange(of: nav.tab) { t in if t == 3 { nav.hideBars = !path.isEmpty } }
+        .onChange(of: path) { p in if nav.tab == 2 { nav.hideBars = !p.isEmpty } }
+        .onChange(of: nav.tab) { t in if t == 2 { nav.hideBars = !path.isEmpty } }
         .onChange(of: nav.scrollToTop) { _ in
-            if nav.tab == 3 && !path.isEmpty { path.removeAll() }
+            if nav.tab == 2 && !path.isEmpty { path.removeAll() }
         }
     }
 

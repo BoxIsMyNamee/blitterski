@@ -32,6 +32,9 @@ struct PostRow: View {
                     }
                     ForEach(post.videos) { InlineVideo(video: $0).padding(.top, 2) }
                     if let q = post.quote { QuoteCard(quote: q).padding(.top, 2) }
+                    if post.images.isEmpty && post.videos.isEmpty && post.quote == nil {
+                        PostLinkPreview(post: post).padding(.top, 2)
+                    }
                     PostActions(post: post, onReply: onReply).padding(.top, 4)
                 }
             }
@@ -292,5 +295,260 @@ struct QuoteCard: View {
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.gray.opacity(0.35), lineWidth: 1))
+    }
+}
+
+// MARK: - Link preview cards
+
+/// Fetches and caches OpenGraph / YouTube oEmbed metadata for raw links in posts.
+final class LinkPreviewLoader {
+    static let shared = LinkPreviewLoader()
+
+    private final class Box: NSObject {
+        let preview: LinkPreview?
+        init(_ p: LinkPreview?) { preview = p }
+    }
+
+    private let cache: NSCache<NSURL, Box> = {
+        let c = NSCache<NSURL, Box>()
+        c.countLimit = 200
+        return c
+    }()
+    private let lock = NSLock()
+    private var inflight: [URL: Task<LinkPreview?, Never>] = [:]
+
+    func cached(_ url: URL) -> LinkPreview? {
+        cache.object(forKey: url as NSURL)?.preview
+    }
+
+    func hasAttempted(_ url: URL) -> Bool {
+        cache.object(forKey: url as NSURL) != nil
+    }
+
+    func load(_ url: URL) async -> LinkPreview? {
+        if let box = cache.object(forKey: url as NSURL) { return box.preview }
+        lock.lock()
+        let task: Task<LinkPreview?, Never>
+        if let existing = inflight[url] {
+            task = existing
+        } else {
+            task = Task.detached(priority: .utility) { [cache] in
+                let result = await Self.fetch(url)
+                cache.setObject(Box(result), forKey: url as NSURL)
+                return result
+            }
+            inflight[url] = task
+        }
+        lock.unlock()
+        let res = await task.value
+        lock.lock(); inflight[url] = nil; lock.unlock()
+        return res
+    }
+
+    static func firstPreviewableURL(in text: String) -> URL? {
+        guard let det = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return nil }
+        let matches = det.matches(in: text, range: NSRange(location: 0, length: (text as NSString).length))
+        for m in matches {
+            guard let url = m.url,
+                  let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
+                  let host = url.host?.lowercased() else { continue }
+            // Skip internal post/status links (already handled by QuoteCard or native navigation).
+            if (host.hasSuffix("x.com") || host.hasSuffix("twitter.com") || host == "bsky.app") &&
+                (url.path.contains("/status/") || url.path.contains("/post/")) {
+                continue
+            }
+            return url
+        }
+        return nil
+    }
+
+    static func youtubeVideoID(_ url: URL) -> String? {
+        let host = (url.host ?? "").lowercased()
+        if host == "youtu.be" {
+            let id = url.pathComponents.dropFirst().first ?? ""
+            return id.isEmpty ? nil : id
+        }
+        if host.hasSuffix("youtube.com") {
+            if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               let v = comps.queryItems?.first(where: { $0.name == "v" })?.value, !v.isEmpty {
+                return v
+            }
+            let parts = url.pathComponents
+            if parts.count >= 3, (parts[1] == "shorts" || parts[1] == "embed" || parts[1] == "live") {
+                return parts[2]
+            }
+        }
+        return nil
+    }
+
+    private static func fetch(_ url: URL) async -> LinkPreview? {
+        // Fast path for YouTube: oEmbed returns title + author in ~100ms, thumbnail is deterministic.
+        if let ytID = youtubeVideoID(url) {
+            let fallbackThumb = URL(string: "https://i.ytimg.com/vi/\(ytID)/hqdefault.jpg")
+            var comps = URLComponents(string: "https://www.youtube.com/oembed")
+            comps?.queryItems = [
+                URLQueryItem(name: "url", value: "https://www.youtube.com/watch?v=\(ytID)"),
+                URLQueryItem(name: "format", value: "json"),
+            ]
+            if let oembedURL = comps?.url {
+                var req = URLRequest(url: oembedURL)
+                req.timeoutInterval = 5
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   (resp as? HTTPURLResponse)?.statusCode == 200,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let title = obj["title"] as? String, !title.isEmpty {
+                    let author = obj["author_name"] as? String ?? ""
+                    let thumb = (obj["thumbnail_url"] as? String).flatMap(URL.init(string:)) ?? fallbackThumb
+                    return LinkPreview(url: url, title: title, description: author, thumb: thumb)
+                }
+            }
+            return LinkPreview(url: url, title: "YouTube Video", description: "", thumb: fallbackThumb)
+        }
+
+        // General web page: fetch HTML and extract OpenGraph / Twitter Card tags.
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 5
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200..<400).contains(http.statusCode),
+              let mime = http.mimeType?.lowercased(), mime.contains("html") else { return nil }
+        let headData = data.prefix(65_536)
+        let html = String(decoding: headData, as: UTF8.self)
+        let title = metaContent(in: html, keys: ["og:title", "twitter:title"]) ?? tagContent(in: html, tag: "title")
+        guard let title, !title.isEmpty else { return nil }
+        let desc = metaContent(in: html, keys: ["og:description", "twitter:description", "description"]) ?? ""
+        let imgStr = metaContent(in: html, keys: ["og:image", "twitter:image", "twitter:image:src"])
+        let thumb = imgStr.flatMap { URL(string: $0, relativeTo: url)?.absoluteURL }
+        return LinkPreview(url: url, title: decodeHTML(title), description: decodeHTML(desc), thumb: thumb)
+    }
+
+    private static func metaContent(in html: String, keys: [String]) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: "<meta\\s+[^>]*>", options: [.caseInsensitive]) else { return nil }
+        let ns = html as NSString
+        let matches = regex.matches(in: html, range: NSRange(location: 0, length: ns.length))
+        for key in keys {
+            let lowerKey = key.lowercased()
+            for m in matches {
+                let tag = ns.substring(with: m.range)
+                let low = tag.lowercased()
+                guard low.contains("\"\(lowerKey)\"") || low.contains("'\(lowerKey)'") else { continue }
+                if let val = attr("content", in: tag), !val.isEmpty { return val }
+            }
+        }
+        return nil
+    }
+
+    private static func attr(_ name: String, in tag: String) -> String? {
+        let pattern = "\(name)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        let ns = tag as NSString
+        guard let m = regex.firstMatch(in: tag, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        if m.range(at: 1).location != NSNotFound { return ns.substring(with: m.range(at: 1)) }
+        if m.range(at: 2).location != NSNotFound { return ns.substring(with: m.range(at: 2)) }
+        return nil
+    }
+
+    private static func tagContent(in html: String, tag: String) -> String? {
+        let pattern = "<\(tag)[^>]*>([\\s\\S]*?)</\(tag)>"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        let ns = html as NSString
+        guard let m = regex.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)),
+              m.range(at: 1).location != NSNotFound else { return nil }
+        return ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func decodeHTML(_ s: String) -> String {
+        s.replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+struct PostLinkPreview: View {
+    let post: Post
+    @State private var fetched: LinkPreview?
+
+    private var detectedURL: URL? {
+        post.linkPreview == nil ? LinkPreviewLoader.firstPreviewableURL(in: post.text) : nil
+    }
+
+    var body: some View {
+        let preview = post.linkPreview ?? fetched ?? detectedURL.flatMap { LinkPreviewLoader.shared.cached($0) }
+        Group {
+            if let preview {
+                LinkPreviewCard(preview: preview)
+            }
+        }
+        .task(id: post.id) {
+            guard post.linkPreview == nil, let url = detectedURL else { return }
+            if let cached = LinkPreviewLoader.shared.cached(url) {
+                fetched = cached
+                return
+            }
+            guard !LinkPreviewLoader.shared.hasAttempted(url) else { return }
+            fetched = await LinkPreviewLoader.shared.load(url)
+        }
+    }
+}
+
+struct LinkPreviewCard: View {
+    let preview: LinkPreview
+
+    var body: some View {
+        Link(destination: preview.url) {
+            VStack(alignment: .leading, spacing: 0) {
+                if let thumb = preview.thumb {
+                    Color.clear
+                        .aspectRatio(16 / 9, contentMode: .fit)
+                        .frame(maxWidth: .infinity, maxHeight: 200)
+                        .overlay(CachedImage(url: thumb, fill: true))
+                        .clipped()
+                        .overlay {
+                            if preview.isYouTube {
+                                Image(systemName: "play.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(.white)
+                                    .frame(width: 52, height: 52)
+                                    .background(Color.black.opacity(0.65), in: Circle())
+                            }
+                        }
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    if !preview.host.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: preview.isYouTube ? "play.rectangle.fill" : "link")
+                                .font(.caption2)
+                                .foregroundStyle(preview.isYouTube ? Color.red : Color.secondary)
+                            Text(preview.host)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Text(preview.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    if !preview.description.isEmpty {
+                        Text(preview.description)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(.secondarySystemBackground).opacity(0.6))
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.gray.opacity(0.3), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
     }
 }

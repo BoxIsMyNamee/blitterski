@@ -21,6 +21,8 @@ targets:
       properties:
         CFBundleDisplayName: Blitterski
         CFBundleName: Blitterski
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
