@@ -246,6 +246,17 @@ struct SwipeCatcher: UIViewRepresentable {
             guard let pan = g as? UIPanGestureRecognizer, let probe, probe.window != nil else { return false }
             let p = pan.location(in: probe)
             guard probe.bounds.contains(p) else { return false }
+            // Don't hijack horizontal scrolling inside nested carousels (e.g. 3/5+ photo strips).
+            if let host {
+                let hp = pan.location(in: host)
+                var hit = host.hitTest(hp, with: nil)
+                while let v = hit, v !== host {
+                    if let sv = v as? UIScrollView, sv.contentSize.width > sv.bounds.width + 1 {
+                        return false
+                    }
+                    hit = v.superview
+                }
+            }
             let vel = pan.velocity(in: probe)
             // Only claim left-swipes; leave right-swipes free for NavigationStack interactive pop.
             return vel.x < 0 && abs(vel.x) > abs(vel.y) * 1.4

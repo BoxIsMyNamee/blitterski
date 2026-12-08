@@ -67,15 +67,13 @@ struct Avatar: View {
 
 struct NetworkBadge: View {
     let network: Network
-    @EnvironmentObject var theme: Theme
 
     var body: some View {
-        Text(network == .x ? "Twitter" : "Bluesky")
-            .font(.system(size: 9, weight: .semibold))
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(theme.accent.opacity(0.18), in: Capsule())
-            .foregroundStyle(theme.accent)
-            .fixedSize()
+        Image(network == .x ? "TwitterLogo" : "BlueskyLogo")
+            .resizable()
+            .scaledToFit()
+            .frame(width: 15, height: 15)
+            .accessibilityLabel(network == .x ? "Twitter" : "Bluesky")
     }
 }
 
@@ -186,22 +184,35 @@ struct ImageGrid: View {
     @State private var viewer: GalleryItem?
 
     var body: some View {
-        let shown = Array(urls.prefix(4))
         Group {
-            if shown.count == 1 {
+            if urls.count == 1 {
                 Color.clear
                     .aspectRatio(ratio ?? 4 / 3, contentMode: .fit)
                     .frame(maxWidth: .infinity, maxHeight: 420)
-                    .overlay(CachedImage(url: shown[0], fill: true))
+                    .overlay(CachedImage(url: urls[0], fill: true))
                     .clipped()
                     .contentShape(Rectangle())
                     .onTapGesture { viewer = GalleryItem(id: 0) }
                     .clipShape(RoundedRectangle(cornerRadius: 12))
+            } else if urls.count == 3 || urls.count >= 5 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(urls.enumerated()), id: \.offset) { i, u in
+                            Color.clear
+                                .frame(width: 215, height: 220)
+                                .overlay(CachedImage(url: u, fill: true))
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                .contentShape(Rectangle())
+                                .onTapGesture { viewer = GalleryItem(id: i) }
+                        }
+                    }
+                }
             } else {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 4), GridItem(.flexible(), spacing: 4)], spacing: 4) {
-                    ForEach(Array(shown.enumerated()), id: \.offset) { i, u in
+                    ForEach(Array(urls.enumerated()), id: \.offset) { i, u in
                         Color.clear
-                            .frame(height: shown.count == 2 ? 220 : 130)
+                            .frame(height: urls.count == 2 ? 220 : 130)
                             .overlay(CachedImage(url: u, fill: true))
                             .clipped()
                             .contentShape(Rectangle())
