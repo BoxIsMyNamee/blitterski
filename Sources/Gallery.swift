@@ -232,7 +232,11 @@ struct ZoomableImage: UIViewRepresentable {
         iv.image = thumb
         let full = ImageLoader.fullSize(url)
         Task { @MainActor in
-            if let img = await ImageLoader.shared.load(full) ?? (full != url ? await ImageLoader.shared.load(url) : nil) {
+            var img = await ImageLoader.shared.load(full)
+            if img == nil, full != url {
+                img = await ImageLoader.shared.load(url)
+            }
+            if let img {
                 iv.image = img
                 context.coordinator.layout()
             }
