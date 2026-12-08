@@ -442,14 +442,22 @@ final class VideoPlayerModel: ObservableObject {
         AVPictureInPictureController.isPictureInPictureSupported()
     }
 
-    func attachPiP(to layer: AVPlayerLayer) {
+    func attachPiP(to layer: AVPlayerLayer, autoStart: Bool = true) {
         guard canPiP else { return }
-        if pipController?.playerLayer === layer { return }
+        if let existing = pipController, existing.playerLayer === layer {
+            existing.canStartPictureInPictureAutomaticallyFromInline = autoStart
+            return
+        }
         let ctrl = AVPictureInPictureController(playerLayer: layer)
+        ctrl?.canStartPictureInPictureAutomaticallyFromInline = autoStart
         let del = PiPDelegate(model: self)
         ctrl?.delegate = del
         pipDelegate = del
         pipController = ctrl
+    }
+
+    func setAutoPiP(_ enabled: Bool) {
+        pipController?.canStartPictureInPictureAutomaticallyFromInline = enabled
     }
 
     func togglePiP() {
@@ -481,6 +489,13 @@ final class VideoPlayerModel: ObservableObject {
                     VideoCoordinator.shared.pipModel = nil
                 }
             }
+        }
+
+        func pictureInPictureController(
+            _ pictureInPictureController: AVPictureInPictureController,
+            restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+        ) {
+            completionHandler(true)
         }
     }
 
@@ -1000,7 +1015,7 @@ struct VideoViewer: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 PlayerLayerView(player: model.player, fill: false) { layer in
-                    model.attachPiP(to: layer)
+                    model.attachPiP(to: layer, autoStart: !video.gif)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -1047,6 +1062,11 @@ struct VideoViewer: View {
         .onAppear {
             VideoCoordinator.shared.fullScreenURL = video.url
             model.player.preventsDisplaySleepDuringVideoPlayback = true
+            // iOS requires the .playback audio session to be active before swiping home
+            // in order for automatic Picture-in-Picture to engage.
+            if !video.gif && model.canPiP {
+                VideoPrefs.shared.applySession(forPiP: true)
+            }
             model.claimPlayback(owner: viewerOwnerID)
             if prefs.captionsEnabled && !video.gif && Translator.shared.hasGeminiKey {
                 VideoSubtitleService.shared.ensureSubtitles(for: video)
@@ -1059,14 +1079,20 @@ struct VideoViewer: View {
             if VideoCoordinator.shared.fullScreenURL == video.url {
                 VideoCoordinator.shared.fullScreenURL = nil
             }
-            if !keepPlayingOnDismiss && !model.isPiPActive {
-                model.releasePlayback(owner: viewerOwnerID)
+            if !model.isPiPActive {
+                model.setAutoPiP(false)
+                VideoPrefs.shared.applySession()
+                if !keepPlayingOnDismiss {
+                    model.releasePlayback(owner: viewerOwnerID)
+                }
             }
         }
         .onChange(of: coordinator.appActive) { active in
             if active {
                 model.resumeFromBackground()
-            } else {
+            } else if video.gif || !model.canPiP {
+                // Do NOT pause PiP-capable videos on resign-active, otherwise iOS won't auto-start PiP
+                // when the user swipes home.
                 model.pauseForBackground()
             }
         }
