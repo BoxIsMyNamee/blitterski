@@ -241,13 +241,23 @@ struct FeedSettingsView: View {
     @EnvironmentObject var config: FeedConfig
     @State private var renaming: FeedDef?
     @State private var draft = ""
+    @State private var loadingFeeds = false
+    @State private var syncNote: String?
+    @State private var showFindFeed = false
 
     var body: some View {
         List {
             Section {
                 ForEach(config.shown) { f in
                     HStack {
-                        Text(config.title(f))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(config.title(f))
+                            if let handle = f.creatorHandle {
+                                Text("@\(handle)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                         Spacer()
                         Button {
                             draft = config.names[f.id] ?? config.title(f)
@@ -270,7 +280,17 @@ struct FeedSettingsView: View {
                     Button {
                         config.shown.append(f)
                     } label: {
-                        Label(f.title, systemImage: "plus.circle")
+                        HStack(spacing: 10) {
+                            Image(systemName: "plus.circle")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(f.title)
+                                if let handle = f.creatorHandle {
+                                    Text("@\(handle)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
                     }
                 }
             } header: {
@@ -279,12 +299,21 @@ struct FeedSettingsView: View {
 
             Section {
                 ForEach(config.combinedCandidates) { f in
-                    Toggle(config.title(f), isOn: Binding(
+                    Toggle(isOn: Binding(
                         get: { config.combined.contains(f.id) },
                         set: { on in
                             if on { config.combined.insert(f.id) } else { config.combined.remove(f.id) }
                             Task { await store.refresh(.combined) }
-                        }))
+                        })) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(config.title(f))
+                            if let handle = f.creatorHandle {
+                                Text("@\(handle)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                 }
             } header: {
                 Text("Combined feed includes")
@@ -293,11 +322,38 @@ struct FeedSettingsView: View {
             }
 
             Section {
-                Button("Load my Bluesky feeds") { Task { await store.fetchSavedFeeds(config) } }
-                    .disabled(store.bskyHandle == nil)
+                Button {
+                    Task { await syncSavedFeeds(showFeedback: true) }
+                } label: {
+                    HStack {
+                        Text("Load my Bluesky feeds")
+                        Spacer()
+                        if loadingFeeds { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(store.bskyHandle == nil || loadingFeeds)
+
+                Button {
+                    showFindFeed = true
+                } label: {
+                    Label("Find or add a Bluesky feed…", systemImage: "magnifyingglass")
+                }
+                .disabled(store.bskyHandle == nil)
             } footer: {
-                Text("Adds the custom feeds you've saved on Bluesky to the Available list.")
+                if let syncNote {
+                    Text(syncNote)
+                } else {
+                    Text("Syncs all your pinned and saved Bluesky feeds, or search by name / paste a bsky.app feed link to add any feed.")
+                }
             }
+        }
+        .task {
+            if store.bskyHandle != nil {
+                await syncSavedFeeds(showFeedback: false)
+            }
+        }
+        .sheet(isPresented: $showFindFeed) {
+            FindBlueskyFeedView()
         }
         .alert("Rename feed", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $draft)
@@ -317,6 +373,135 @@ struct FeedSettingsView: View {
         .environment(\.editMode, .constant(.active))
         .navigationTitle("Choose feeds")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func syncSavedFeeds(showFeedback: Bool) async {
+        guard !loadingFeeds else { return }
+        loadingFeeds = true
+        let result = await store.fetchSavedFeeds(config)
+        loadingFeeds = false
+        switch result {
+        case .success(let count):
+            if showFeedback {
+                syncNote = count == 0
+                    ? "No saved Bluesky custom feeds found on your account."
+                    : "Loaded \(count) Bluesky feed\(count == 1 ? "" : "s")."
+            }
+        case .failure(let err):
+            if showFeedback {
+                syncNote = "Couldn't load Bluesky feeds: \(err.localizedDescription)"
+            }
+        }
+    }
+}
+
+private struct FindBlueskyFeedView: View {
+    @EnvironmentObject var store: FeedStore
+    @EnvironmentObject var config: FeedConfig
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var query = ""
+    @State private var results: [FeedDef] = []
+    @State private var loading = false
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack {
+                        TextField("Search feeds (e.g. For You) or paste link", text: $query)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.search)
+                            .onSubmit { Task { await runSearch() } }
+                        if !query.isEmpty {
+                            Button { query = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    Button {
+                        Task { await runSearch() }
+                    } label: {
+                        HStack {
+                            Text("Search")
+                            Spacer()
+                            if loading { ProgressView().controlSize(.small) }
+                        }
+                    }
+                    .disabled(loading)
+                } footer: {
+                    Text("Search by name (like \"For You\") or paste a Bluesky feed URL (bsky.app/profile/…/feed/…).")
+                }
+
+                if let error {
+                    Section {
+                        Text(error).foregroundStyle(.red).font(.footnote)
+                    }
+                }
+
+                Section {
+                    if results.isEmpty && !loading {
+                        Text("No feeds found").foregroundStyle(.secondary)
+                    }
+                    ForEach(results) { feed in
+                        let inCombined = config.combined.contains(feed.id)
+                        let alreadyAdded = config.extra.contains { $0.id == feed.id }
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(feed.title.replacingOccurrences(of: "Bluesky: ", with: ""))
+                                    .font(.body.weight(.medium))
+                                if let handle = feed.creatorHandle {
+                                    Text("by @\(handle)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            if inCombined {
+                                Label("In Combined", systemImage: "checkmark.circle.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.green)
+                            } else {
+                                Button(alreadyAdded ? "Add to Combined" : "Add") {
+                                    config.mergeExtra([feed])
+                                    config.combined.insert(feed.id)
+                                    Task { await store.refresh(.combined) }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                } header: {
+                    Text(query.trimmingCharacters(in: .whitespaces).isEmpty ? "Popular feeds" : "Results")
+                }
+            }
+            .navigationTitle("Find Bluesky Feed")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .task {
+                if results.isEmpty { await runSearch() }
+            }
+        }
+    }
+
+    private func runSearch() async {
+        loading = true
+        error = nil
+        do {
+            results = try await store.bsky.searchFeedGenerators(query: query)
+        } catch {
+            self.error = error.localizedDescription
+        }
+        loading = false
     }
 }
 

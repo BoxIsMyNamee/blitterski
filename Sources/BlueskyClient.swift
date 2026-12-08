@@ -374,26 +374,128 @@ actor BlueskyClient {
         try await threadWithParents(uri: uri).replies
     }
 
-    /// The user's saved/pinned custom feeds, so they can be added as tabs.
+    /// The user's saved/pinned custom feeds, so they can be added as tabs or Combined sources.
+    /// Reads both v2 and v1 preferences, puts pinned feeds first, deduplicates URIs, and fetches
+    /// all feeds in chunks of 25 so nothing gets silently cut off.
     func savedFeeds() async throws -> [FeedDef] {
         let prefs = try await get("app.bsky.actor.getPreferences", [])
         guard let root = try JSONSerialization.jsonObject(with: prefs) as? [String: Any],
               let arr = root["preferences"] as? [[String: Any]] else { return [] }
-        var uris: [String] = []
-        for p in arr where (p["$type"] as? String) == "app.bsky.actor.defs#savedFeedsPrefV2" {
-            for it in (p["items"] as? [[String: Any]]) ?? [] where (it["type"] as? String) == "feed" {
-                if let v = it["value"] as? String { uris.append(v) }
+
+        var pinnedURIs: [String] = []
+        var savedURIs: [String] = []
+
+        for p in arr {
+            let type = p["$type"] as? String
+            if type == "app.bsky.actor.defs#savedFeedsPrefV2" {
+                for it in (p["items"] as? [[String: Any]]) ?? [] where (it["type"] as? String) == "feed" {
+                    guard let v = it["value"] as? String, !v.isEmpty else { continue }
+                    if (it["pinned"] as? Bool) == true {
+                        pinnedURIs.append(v)
+                    } else {
+                        savedURIs.append(v)
+                    }
+                }
+            } else if type == "app.bsky.actor.defs#savedFeedsPref" {
+                for v in (p["pinned"] as? [String]) ?? [] where v.contains("/app.bsky.feed.generator/") {
+                    pinnedURIs.append(v)
+                }
+                for v in (p["saved"] as? [String]) ?? [] where v.contains("/app.bsky.feed.generator/") {
+                    savedURIs.append(v)
+                }
             }
         }
-        guard !uris.isEmpty else { return [] }
-        let q = uris.prefix(25).map { URLQueryItem(name: "feeds", value: $0) }
-        let data = try await get("app.bsky.feed.getFeedGenerators", q)
+
+        var seen = Set<String>()
+        var orderedURIs: [String] = []
+        for u in pinnedURIs + savedURIs where seen.insert(u).inserted {
+            orderedURIs.append(u)
+        }
+        guard !orderedURIs.isEmpty else { return [] }
+
+        var byURI: [String: FeedDef] = [:]
+        for start in stride(from: 0, to: orderedURIs.count, by: 25) {
+            let chunk = Array(orderedURIs[start..<min(start + 25, orderedURIs.count)])
+            let q = chunk.map { URLQueryItem(name: "feeds", value: $0) }
+            if let data = try? await get("app.bsky.feed.getFeedGenerators", q),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let feeds = obj["feeds"] as? [[String: Any]] {
+                for f in feeds {
+                    if let def = Self.parseFeedGenerator(f) {
+                        byURI[def.generatorURI ?? ""] = def
+                    }
+                }
+            } else {
+                // If a batch failed (e.g. one deleted feed), fetch individually so the rest still load.
+                for u in chunk {
+                    if let def = try? await fetchSingleFeedGenerator(uri: u) {
+                        byURI[u] = def
+                    }
+                }
+            }
+        }
+        return orderedURIs.compactMap { byURI[$0] }
+    }
+
+    /// Searches popular Bluesky custom feeds by name, or resolves a pasted `bsky.app` feed URL / `at://` URI.
+    func searchFeedGenerators(query: String) async throws -> [FeedDef] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Direct at:// feed generator URI
+        if trimmed.hasPrefix("at://") && trimmed.contains("/app.bsky.feed.generator/") {
+            if let def = try? await fetchSingleFeedGenerator(uri: trimmed) {
+                return [def]
+            }
+        }
+
+        // Direct bsky.app feed URL: https://bsky.app/profile/<handleOrDid>/feed/<rkey>
+        if let url = URL(string: trimmed),
+           let host = url.host?.lowercased(), host.contains("bsky.app") {
+            let parts = url.pathComponents.filter { $0 != "/" }
+            if parts.count >= 4, parts[0] == "profile", parts[2] == "feed" {
+                let actor = parts[1]
+                let rkey = parts[3]
+                let did: String
+                if actor.hasPrefix("did:") {
+                    did = actor
+                } else {
+                    let rdata = try await get("com.atproto.identity.resolveHandle", [
+                        URLQueryItem(name: "handle", value: actor)
+                    ])
+                    guard let robj = try JSONSerialization.jsonObject(with: rdata) as? [String: Any],
+                          let resolved = robj["did"] as? String else { return [] }
+                    did = resolved
+                }
+                let uri = "at://\(did)/app.bsky.feed.generator/\(rkey)"
+                if let def = try? await fetchSingleFeedGenerator(uri: uri) {
+                    return [def]
+                }
+            }
+        }
+
+        var params = [URLQueryItem(name: "limit", value: "25")]
+        if !trimmed.isEmpty {
+            params.append(URLQueryItem(name: "query", value: trimmed))
+        }
+        let data = try await get("app.bsky.unspecced.getPopularFeedGenerators", params)
         guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let feeds = obj["feeds"] as? [[String: Any]] else { return [] }
-        return feeds.compactMap { f in
-            guard let uri = f["uri"] as? String, let name = f["displayName"] as? String else { return nil }
-            return FeedDef(id: "bsky:\(uri)", title: "Bluesky: \(name)", kind: .bskyGenerator, generatorURI: uri)
-        }
+        return feeds.compactMap(Self.parseFeedGenerator)
+    }
+
+    private func fetchSingleFeedGenerator(uri: String) async throws -> FeedDef? {
+        let data = try await get("app.bsky.feed.getFeedGenerator", [
+            URLQueryItem(name: "feed", value: uri)
+        ])
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let view = obj["view"] as? [String: Any] else { return nil }
+        return Self.parseFeedGenerator(view)
+    }
+
+    private static func parseFeedGenerator(_ f: [String: Any]) -> FeedDef? {
+        guard let uri = f["uri"] as? String, let name = f["displayName"] as? String else { return nil }
+        let creator = (f["creator"] as? [String: Any])?["handle"] as? String
+        return FeedDef(id: "bsky:\(uri)", title: "Bluesky: \(name)", kind: .bskyGenerator, generatorURI: uri, creatorHandle: creator)
     }
 
     // MARK: Writing

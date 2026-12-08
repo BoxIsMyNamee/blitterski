@@ -16,6 +16,7 @@ struct FeedDef: Codable, Identifiable, Hashable {
     var title: String
     var kind: Kind
     var generatorURI: String? = nil
+    var creatorHandle: String? = nil
 
     static let combined = FeedDef(id: "combined", title: "Combined", kind: .combined)
     static let xForYou = FeedDef(id: "x.foryou", title: "Twitter: For You", kind: .xForYou)
@@ -47,6 +48,20 @@ final class FeedConfig: ObservableObject {
     /// Everything that can feed Combined (any single-source feed).
     var combinedCandidates: [FeedDef] {
         (FeedDef.builtins + extra).filter { $0.kind != .combined }
+    }
+
+    /// Merges newly fetched or manually added Bluesky feeds into `extra`, deduplicating by `id`
+    /// while preserving pinned/fresh order first and keeping any previously added custom feeds.
+    func mergeExtra(_ incoming: [FeedDef]) {
+        var seen = Set<String>()
+        var merged: [FeedDef] = []
+        for f in incoming where seen.insert(f.id).inserted {
+            merged.append(f)
+        }
+        for f in extra where seen.insert(f.id).inserted {
+            merged.append(f)
+        }
+        extra = merged
     }
 
     /// Same data read straight from disk, so the store doesn't need a reference to the config.
@@ -922,7 +937,14 @@ final class FeedStore: ObservableObject {
         states = [:]
     }
 
-    func fetchSavedFeeds(_ config: FeedConfig) async {
-        if let feeds = try? await bsky.savedFeeds() { config.extra = feeds }
+    @discardableResult
+    func fetchSavedFeeds(_ config: FeedConfig) async -> Result<Int, Error> {
+        do {
+            let feeds = try await bsky.savedFeeds()
+            config.mergeExtra(feeds)
+            return .success(feeds.count)
+        } catch {
+            return .failure(error)
+        }
     }
 }
