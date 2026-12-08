@@ -201,6 +201,9 @@ enum XTimelineParser {
         f.dateFormat = "EEE MMM dd HH:mm:ss Z yyyy"
         let date = (legacy["created_at"] as? String).flatMap(f.date(from:)) ?? Date()
 
+        let replyTo = legacy["in_reply_to_status_id_str"] as? String
+        let isReply = (replyTo?.isEmpty == false)
+
         return Post(id: id, network: .x, authorHandle: handle, authorName: name,
                     avatarURL: avatar.flatMap(URL.init(string:)), text: text, createdAt: date,
                     replyCount: legacy["reply_count"] as? Int ?? 0,
@@ -209,7 +212,8 @@ enum XTimelineParser {
                     images: images, videos: videos, quote: quote, imageRatio: imageRatio, repostedBy: repostedBy,
                     url: URL(string: "https://x.com/\(handle)/status/\(id)"),
                     liked: legacy["favorited"] as? Bool ?? false,
-                    reposted: legacy["retweeted"] as? Bool ?? false)
+                    reposted: legacy["retweeted"] as? Bool ?? false,
+                    isReply: isReply)
     }
 
     private static func displayName(of r: [String: Any]) -> String? {

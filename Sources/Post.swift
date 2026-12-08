@@ -31,6 +31,7 @@ struct Post: Identifiable, Hashable, Codable {
     var repostRecord: String? = nil
     var rootURI: String? = nil
     var rootCID: String? = nil
+    var isReply: Bool = false
 }
 
 struct QuotedPost: Hashable, Codable {

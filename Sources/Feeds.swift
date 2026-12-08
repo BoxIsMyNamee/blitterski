@@ -304,10 +304,13 @@ final class FeedStore: ObservableObject {
                 }
             }
             // Several Twitter sources take turns; Bluesky is shuffled so refreshes feel fresh.
+            // Keep Combined focused on original posts (and reposts of them) by dropping replies.
             var xs: [Post] = []
             let longest = xlists.map(\.count).max() ?? 0
             for i in 0..<longest { for l in xlists where i < l.count { xs.append(l[i]) } }
-            let merged = Self.mix(Self.unique(xs), Self.unique(blist).shuffled())
+            let cleanX = Self.unique(xs).filter { !$0.isReply }
+            let cleanB = Self.unique(blist).filter { !$0.isReply }.shuffled()
+            let merged = Self.mix(cleanX, cleanB)
             if merged.isEmpty, let e = errors.first { throw e }
             let enc = (try? JSONEncoder().encode(newCursors)).flatMap { String(data: $0, encoding: .utf8) }
             return (merged, newCursors.isEmpty ? nil : enc)

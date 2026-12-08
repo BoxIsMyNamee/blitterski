@@ -1,16 +1,16 @@
 {
-  "name": "Twitter (blitterski)",
+  "name": "Blitterski",
   "identifier": "com.boxismynamee.blitterski.source",
-  "subtitle": "Builds of the Twitter-themed client",
+  "subtitle": "Builds of Blitterski",
   "apps": [
     {
-      "name": "Twitter",
+      "name": "Blitterski",
       "bundleIdentifier": "com.boxismynamee.twitterclient",
       "developerName": "BoxIsMyNamee",
-      "version": "1.0",
-      "versionDate": "2026-11-09",
+      "version": "1.0.0",
+      "versionDate": "2026-12-07",
       "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
-      "localizedDescription": "Personal Twitter-style timeline client.",
+      "localizedDescription": "Personal Twitter & Bluesky timeline client.",
       "iconURL": "https://raw.githubusercontent.com/BoxIsMyNamee/blitterski/main/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
       "size": 0
     }

@@ -19,7 +19,8 @@ targets:
     info:
       path: Sources/Info.plist
       properties:
-        CFBundleDisplayName: Twitter
+        CFBundleDisplayName: Blitterski
+        CFBundleName: Blitterski
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

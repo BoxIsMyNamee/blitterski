@@ -463,7 +463,8 @@ actor BlueskyClient {
                     likeRecord: p.viewer?.like,
                     repostRecord: p.viewer?.repost,
                     rootURI: p.record.reply?.root.uri ?? p.uri,
-                    rootCID: p.record.reply?.root.cid ?? p.cid)
+                    rootCID: p.record.reply?.root.cid ?? p.cid,
+                    isReply: p.record.reply != nil)
     }
 
     /// Replaces truncated link spans in Bluesky post text with their full facet URIs so links work when tapped.
