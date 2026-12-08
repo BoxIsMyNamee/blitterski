@@ -153,14 +153,14 @@ struct TranslationSettingsView: View {
                     }
                 }
                 if savedNote {
-                    Text("Saved! Posts will translate inline with Gemini 2.5 Flash.")
+                    Text("Saved! Uses Gemini 3.5 Flash-Lite for inline post translation and video subtitles.")
                         .font(.footnote)
                         .foregroundStyle(.green)
                 }
             } header: {
                 Text("Gemini API Key (Optional)")
             } footer: {
-                Text("Without a key, Blitterski uses Apple's built-in on-device Translate. With your Gemini AI Studio key, posts translate inline with better slang, memes, and context. Stored only on this device.")
+                Text("Without a key, Blitterski uses Apple's built-in on-device Translate for posts. With your Gemini AI Studio key, posts translate inline and muted videos can generate live synced subtitles (CC). Stored only on this device.")
             }
         }
         .navigationTitle("Translation")

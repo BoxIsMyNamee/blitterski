@@ -26,6 +26,8 @@ targets:
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+        UIBackgroundModes:
+          - audio
         ITSAppUsesNonExemptEncryption: false
         NSPhotoLibraryAddUsageDescription: Save photos from posts to your library.
     settings:

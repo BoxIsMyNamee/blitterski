@@ -50,6 +50,7 @@ struct PostDetailView: View {
                             }
                         }
                     }
+                    .environment(\.autoplayVideo, false)
                 }
 
                 SwipeRow(liked: post.liked,
@@ -116,6 +117,7 @@ struct PostDetailView: View {
                         }
                         Divider()
                     }
+                    .environment(\.autoplayVideo, false)
                     .transition(.opacity)
                 }
             }

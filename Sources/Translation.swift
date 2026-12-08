@@ -1,5 +1,7 @@
 import SwiftUI
 import NaturalLanguage
+import AVFoundation
+import CryptoKit
 #if canImport(Translation)
 import Translation
 #endif
@@ -79,7 +81,7 @@ final class Translator: ObservableObject {
         \(text)
         """
 
-        guard var comps = URLComponents(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent") else {
+        guard var comps = URLComponents(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent") else {
             errors[postID] = "Invalid Gemini endpoint"
             return
         }
@@ -224,5 +226,198 @@ struct AppleTranslationSheetModifier: ViewModifier {
         #else
         content
         #endif
+    }
+}
+
+// MARK: - Video subtitles (Gemini 3.5 Flash-Lite)
+
+struct SubtitleCue: Codable, Hashable {
+    let start: Double
+    let end: Double
+    let text: String
+}
+
+/// Extracts a video's audio track on-device (`.m4a`), transcribes timestamped captions via Gemini
+/// (translating foreign speech into the user's language), and caches results in memory + on disk.
+@MainActor
+final class VideoSubtitleService: ObservableObject {
+    static let shared = VideoSubtitleService()
+
+    @Published private(set) var cuesByURL: [URL: [SubtitleCue]] = [:]
+    @Published private(set) var loadingURLs: Set<URL> = []
+    @Published private(set) var errors: [URL: String] = [:]
+
+    func activeText(for url: URL, at seconds: Double) -> String? {
+        guard let cues = cuesByURL[url], !cues.isEmpty else { return nil }
+        for c in cues {
+            if seconds >= c.start - 0.15 && seconds <= c.end + 0.2 {
+                return c.text
+            }
+        }
+        return nil
+    }
+
+    func ensureSubtitles(for video: PostVideo) {
+        let keyURL = video.url
+        if cuesByURL[keyURL] != nil || loadingURLs.contains(keyURL) { return }
+        if let disk = Self.readDiskCache(for: keyURL) {
+            cuesByURL[keyURL] = disk
+            return
+        }
+        let apiKey = Translator.shared.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !apiKey.isEmpty else {
+            errors[keyURL] = "Add your Gemini API key in Settings → Translation"
+            return
+        }
+
+        loadingURLs.insert(keyURL)
+        errors[keyURL] = nil
+
+        let sourceURL = video.saveURL ?? video.url
+        Task { [weak self] in
+            let result = await Self.generateSubtitles(sourceURL: sourceURL, apiKey: apiKey)
+            guard let self else { return }
+            self.loadingURLs.remove(keyURL)
+            switch result {
+            case .success(let cues):
+                self.cuesByURL[keyURL] = cues
+                self.errors[keyURL] = nil
+                Self.writeDiskCache(cues, for: keyURL)
+            case .failure(let err):
+                self.errors[keyURL] = err.localizedDescription
+            }
+        }
+    }
+
+    private static func generateSubtitles(sourceURL: URL, apiKey: String) async -> Result<[SubtitleCue], Error> {
+        do {
+            let (mediaData, mimeType) = try await extractAudioOrMedia(from: sourceURL)
+            guard mediaData.count <= 18 * 1024 * 1024 else {
+                return .failure(AppError(message: "Video audio too large for subtitles"))
+            }
+
+            let targetLang = Locale.current.localizedString(forLanguageCode: Locale.current.language.languageCode?.identifier ?? "en") ?? "English"
+            let prompt = """
+            Transcribe all spoken dialogue in this audio as synced subtitles in \(targetLang) (translate naturally into \(targetLang) if spoken in another language).
+            Return ONLY a JSON array of objects with numeric "start" and "end" seconds and short "text" lines (1-2 lines max per cue).
+            If there is no speech (only music or silence), return [].
+            Example: [{"start": 0.2, "end": 2.6, "text": "Hello everyone"}]
+            """
+
+            guard var comps = URLComponents(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent") else {
+                return .failure(AppError(message: "Invalid Gemini endpoint"))
+            }
+            comps.queryItems = [URLQueryItem(name: "key", value: apiKey)]
+            guard let endpoint = comps.url else {
+                return .failure(AppError(message: "Invalid Gemini endpoint"))
+            }
+
+            var req = URLRequest(url: endpoint)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 35
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let payload: [String: Any] = [
+                "contents": [
+                    [
+                        "parts": [
+                            [
+                                "inlineData": [
+                                    "mimeType": mimeType,
+                                    "data": mediaData.base64EncodedString()
+                                ]
+                            ],
+                            ["text": prompt]
+                        ]
+                    ]
+                ],
+                "generationConfig": [
+                    "temperature": 0.1,
+                    "responseMimeType": "application/json"
+                ]
+            ]
+            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200,
+                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let cands = root["candidates"] as? [[String: Any]],
+                  let content = cands.first?["content"] as? [String: Any],
+                  let parts = content["parts"] as? [[String: Any]],
+                  let rawText = parts.first?["text"] as? String else {
+                let errMsg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+                    .flatMap { ($0["error"] as? [String: Any])?["message"] as? String }
+                return .failure(AppError(message: errMsg ?? "Subtitles failed (HTTP \(code))"))
+            }
+
+            let cues = parseCues(rawText)
+            return .success(cues)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    /// Exports just the `.m4a` audio track on-device (tiny ~300KB file); falls back to small MP4 download if needed.
+    private static func extractAudioOrMedia(from url: URL) async throws -> (Data, String) {
+        let asset = AVURLAsset(url: url)
+        if let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) {
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
+            exporter.outputURL = dest
+            exporter.outputFileType = .m4a
+            exporter.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: 120, preferredTimescale: 600))
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                exporter.exportAsynchronously { cont.resume() }
+            }
+            defer { try? FileManager.default.removeItem(at: dest) }
+            if exporter.status == .completed, let data = try? Data(contentsOf: dest), !data.isEmpty {
+                return (data, "audio/mp4")
+            }
+        }
+
+        // Fallback for direct MP4 files when M4A export isn't supported.
+        if url.pathExtension.lowercased() == "mp4" {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            if !data.isEmpty && data.count <= 14 * 1024 * 1024 {
+                return (data, "video/mp4")
+            }
+        }
+        throw AppError(message: "Couldn't extract audio for subtitles")
+    }
+
+    private static func parseCues(_ raw: String) -> [SubtitleCue] {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("```") {
+            if let firstNewline = s.firstIndex(of: "\n") {
+                s = String(s[s.index(after: firstNewline)...])
+            }
+            if s.hasSuffix("```") {
+                s = String(s.dropLast(3))
+            }
+            s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let data = s.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([SubtitleCue].self, from: data) else {
+            return []
+        }
+        return decoded
+            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.end > $0.start }
+            .sorted { $0.start < $1.start }
+    }
+
+    private static func cacheURL(for url: URL) -> URL? {
+        guard let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let hash = SHA256.hash(data: Data(url.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
+        return dir.appendingPathComponent("subtitles-\(hash.prefix(24)).json")
+    }
+
+    private static func readDiskCache(for url: URL) -> [SubtitleCue]? {
+        guard let u = cacheURL(for: url), let d = try? Data(contentsOf: u),
+              let cues = try? JSONDecoder().decode([SubtitleCue].self, from: d) else { return nil }
+        return cues
+    }
+
+    private static func writeDiskCache(_ cues: [SubtitleCue], for url: URL) {
+        guard let u = cacheURL(for: url), let d = try? JSONEncoder().encode(cues) else { return }
+        try? d.write(to: u, options: .atomic)
     }
 }
