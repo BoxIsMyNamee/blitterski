@@ -188,7 +188,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         }
     }
 
-    private func waitForProfile(timeout: Double, trigger: () -> Void) async -> (profile: UserProfile?, posts: [Post])? {
+    private func waitForProfile(timeout: Double, allowProfileOnly: Bool, trigger: () -> Void) async -> (profile: UserProfile?, posts: [Post])? {
         if Task.isCancelled { return nil }
         let token = UUID()
         return await withTaskCancellationHandler {
@@ -203,20 +203,20 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 trigger()
                 // Nudge past sensitive-profile interstitials or lazy timeline triggers if needed.
                 Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
                     guard let self, self.profileToken == token, self.profileCont != nil else { return }
                     self.webView.evaluateJavaScript("""
                     (function(){
                       const btn = document.querySelector('[data-testid="empty_state_button_text"]');
                       if (btn) btn.click();
-                      window.scrollBy(0, 200);
+                      window.scrollBy(0, 250);
                     })();
                     """, completionHandler: nil)
                 }
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                     guard let self, self.profileToken == token else { return }
-                    if let prof = self.capturedProfile {
+                    if allowProfileOnly, let prof = self.capturedProfile {
                         self.finishProfile((prof, []))
                     } else {
                         self.finishProfile(nil)
@@ -367,7 +367,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         let spaPath = url.path
 
         if isOnX && (webView.url?.path.lowercased() ?? "") != spaPath.lowercased() {
-            let spaResult = await waitForProfile(timeout: 2.4) {
+            let spaResult = await waitForProfile(timeout: 6.0, allowProfileOnly: false) {
                 self.webView.evaluateJavaScript(
                     "history.pushState(null, '', \(Self.jsString(spaPath))); window.dispatchEvent(new PopStateEvent('popstate'));",
                     completionHandler: nil
@@ -377,7 +377,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             try Task.checkCancellation()
         }
 
-        let loadResult = await waitForProfile(timeout: 24.0) {
+        let loadResult = await waitForProfile(timeout: 22.0, allowProfileOnly: true) {
             self.freshLoad(url)
         }
         try Task.checkCancellation()

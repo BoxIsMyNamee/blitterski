@@ -218,9 +218,17 @@ enum XTimelineParser {
         return user(from: res)
     }
 
+    private static func intVal(_ v: Any?) -> Int? {
+        if let i = v as? Int { return i }
+        if let n = v as? NSNumber { return n.intValue }
+        if let s = v as? String { return Int(s) }
+        return nil
+    }
+
     static func user(from raw: [String: Any]) -> UserProfile? {
         let u = (raw["user"] as? [String: Any]) ?? raw
         let legacy = u["legacy"] as? [String: Any] ?? [:]
+        let counts = u["relationship_counts"] as? [String: Any] ?? [:]
         let handle = (dig(u, ["core", "screen_name"]) as? String) ?? (legacy["screen_name"] as? String) ?? ""
         guard !handle.isEmpty else { return nil }
         let name = (dig(u, ["core", "name"]) as? String) ?? (legacy["name"] as? String) ?? handle
@@ -231,7 +239,17 @@ enum XTimelineParser {
         let id = (u["rest_id"] as? String) ?? handle.lowercased()
         let banner = ((legacy["profile_banner_url"] as? String) ?? (dig(u, ["banner", "image_url"]) as? String))
             .flatMap(URL.init(string:))
-        let followers = (legacy["followers_count"] as? Int) ?? (legacy["normal_followers_count"] as? Int)
+        let followers = intVal(legacy["followers_count"])
+            ?? intVal(legacy["normal_followers_count"])
+            ?? intVal(counts["followers"])
+            ?? intVal(u["followers_count"])
+        let following = intVal(legacy["friends_count"])
+            ?? intVal(legacy["following_count"])
+            ?? intVal(counts["following"])
+            ?? intVal(u["friends_count"])
+        let posts = intVal(legacy["statuses_count"])
+            ?? intVal(legacy["tweet_count"])
+            ?? intVal(u["statuses_count"])
         return UserProfile(
             id: "x:\(id)",
             network: .x,
@@ -240,8 +258,8 @@ enum XTimelineParser {
             avatarURL: avatar.flatMap(URL.init(string:)),
             bio: bio,
             followersCount: followers,
-            followingCount: legacy["friends_count"] as? Int,
-            postsCount: legacy["statuses_count"] as? Int,
+            followingCount: following,
+            postsCount: posts,
             bannerURL: banner,
             verified: (u["is_blue_verified"] as? Bool) ?? (legacy["verified"] as? Bool) ?? false
         )
