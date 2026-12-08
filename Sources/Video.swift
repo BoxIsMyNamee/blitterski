@@ -83,6 +83,12 @@ final class VideoPrefs: ObservableObject {
     }
 }
 
+struct InAppPiPItem: Identifiable {
+    let video: PostVideo
+    let model: VideoPlayerModel
+    var id: URL { video.url }
+}
+
 /// Coordinates active video playback across the app so at most one inline video plays at a time,
 /// inline playback pauses in background, and Picture-in-Picture players stay alive when dismissed.
 @MainActor
@@ -93,6 +99,7 @@ final class VideoCoordinator: ObservableObject {
     @Published var appActive = true
     @Published private(set) var activeInlineID: UUID?
     @Published var pipModel: VideoPlayerModel?
+    @Published var inAppPiP: InAppPiPItem?
 
     private var visibleInlineIDs: [UUID] = []
     private var observers: [NSObjectProtocol] = []
@@ -146,7 +153,8 @@ final class VideoPlayerPool {
         while order.count > maxCached {
             guard let oldest = order.first(where: { url in
                 url != VideoCoordinator.shared.fullScreenURL &&
-                url != VideoCoordinator.shared.pipModel?.primaryURL
+                url != VideoCoordinator.shared.pipModel?.primaryURL &&
+                url != VideoCoordinator.shared.inAppPiP?.video.url
             }) else { break }
             order.removeAll { $0 == oldest }
             if let m = models.removeValue(forKey: oldest) {
@@ -174,6 +182,7 @@ final class VideoPlayerModel: ObservableObject {
     @Published var isPiPActive = false
 
     var isScrubbing = false
+    var isUserPaused: Bool { userPaused }
     private var activeURL: URL
     private var triedFallback = false
     private var userPaused = false
@@ -479,6 +488,13 @@ final class VideoPlayerModel: ObservableObject {
                 guard let model else { return }
                 model.isPiPActive = true
                 VideoCoordinator.shared.pipModel = model
+            }
+        }
+
+        func pictureInPictureControllerDidStartPictureInPicture(_ c: AVPictureInPictureController) {
+            Task { @MainActor [weak model] in
+                guard let model, !model.isUserPaused else { return }
+                model.play()
             }
         }
 
@@ -805,6 +821,7 @@ struct InlineVideo: View {
         autoplayVideo
             && onScreen
             && mediaActive
+            && coordinator.inAppPiP == nil
             && coordinator.activeInlineID == token
     }
 
@@ -1061,6 +1078,9 @@ struct VideoViewer: View {
         .statusBarHidden(!showControls)
         .onAppear {
             VideoCoordinator.shared.fullScreenURL = video.url
+            if VideoCoordinator.shared.inAppPiP?.video.url == video.url {
+                VideoCoordinator.shared.inAppPiP = nil
+            }
             model.player.preventsDisplaySleepDuringVideoPlayback = true
             // iOS requires the .playback audio session to be active before swiping home
             // in order for automatic Picture-in-Picture to engage.
@@ -1079,7 +1099,8 @@ struct VideoViewer: View {
             if VideoCoordinator.shared.fullScreenURL == video.url {
                 VideoCoordinator.shared.fullScreenURL = nil
             }
-            if !model.isPiPActive {
+            let handedOffToInAppPiP = VideoCoordinator.shared.inAppPiP?.video.url == video.url
+            if !model.isPiPActive && !handedOffToInAppPiP {
                 model.setAutoPiP(false)
                 VideoPrefs.shared.applySession()
                 if !keepPlayingOnDismiss {
@@ -1095,10 +1116,6 @@ struct VideoViewer: View {
                 // when the user swipes home.
                 model.pauseForBackground()
             }
-        }
-        .onChange(of: model.isPiPActive) { active in
-            // Dismiss the overlay smoothly once Picture-in-Picture takes over so you can browse!
-            if active { dismiss() }
         }
     }
 
@@ -1196,9 +1213,12 @@ struct VideoViewer: View {
     private var topBar: some View {
         HStack(spacing: 10) {
             Spacer()
-            if model.canPiP && !video.gif {
+            if !video.gif {
                 Button {
-                    model.togglePiP()
+                    // Tapping the PiP button pops into the floating in-app corner mini-player
+                    // so you can keep scrolling the app while watching.
+                    VideoCoordinator.shared.inAppPiP = InAppPiPItem(video: video, model: model)
+                    dismiss()
                 } label: {
                     Image(systemName: "pip.enter")
                         .font(.headline)
@@ -1207,7 +1227,7 @@ struct VideoViewer: View {
                         .background(Color.black.opacity(0.55), in: Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Picture in Picture")
+                .accessibilityLabel("Mini player")
             }
             if video.savable {
                 Button { Task { await save() } } label: {
@@ -1420,4 +1440,165 @@ private func formatVideoTime(_ seconds: Double) -> String {
     let mins = total / 60
     let secs = total % 60
     return String(format: "%d:%02d", mins, secs)
+}
+
+/// Draggable, corner-snapping in-app Picture-in-Picture mini-player triggered by the PiP button
+/// inside `VideoViewer` so the user can keep scrolling the app while watching.
+struct InAppPiPOverlay: View {
+    @ObservedObject private var coordinator = VideoCoordinator.shared
+    @State private var expanded: InAppPiPItem?
+
+    var body: some View {
+        GeometryReader { geo in
+            if let item = coordinator.inAppPiP {
+                InAppPiPCard(
+                    item: item,
+                    bounds: geo.size,
+                    safeInsets: geo.safeAreaInsets,
+                    onExpand: {
+                        VideoCoordinator.shared.fullScreenURL = item.video.url
+                        expanded = item
+                    },
+                    onClose: {
+                        item.model.pause()
+                        item.model.setAutoPiP(false)
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            coordinator.inAppPiP = nil
+                        }
+                    }
+                )
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
+            }
+        }
+        .allowsHitTesting(coordinator.inAppPiP != nil)
+        .fullScreenCover(item: $expanded) { item in
+            VideoViewer(video: item.video, model: item.model, keepPlayingOnDismiss: false)
+                .modifier(ClearFullScreenBackground())
+        }
+    }
+}
+
+private struct InAppPiPCard: View {
+    let item: InAppPiPItem
+    let bounds: CGSize
+    let safeInsets: EdgeInsets
+    let onExpand: () -> Void
+    let onClose: () -> Void
+
+    @ObservedObject private var model: VideoPlayerModel
+    @ObservedObject private var prefs = VideoPrefs.shared
+    @State private var pipOwnerID = UUID()
+    @State private var cornerRight = true
+    @State private var cornerBottom = true
+    @State private var dragOffset: CGSize = .zero
+
+    init(item: InAppPiPItem, bounds: CGSize, safeInsets: EdgeInsets, onExpand: @escaping () -> Void, onClose: @escaping () -> Void) {
+        self.item = item
+        self.bounds = bounds
+        self.safeInsets = safeInsets
+        self.onExpand = onExpand
+        self.onClose = onClose
+        self.model = item.model
+    }
+
+    private var ratio: CGFloat {
+        let raw = item.video.aspectRatio ?? model.naturalRatio ?? (16.0 / 9.0)
+        return min(max(raw, 0.75), 1.85)
+    }
+
+    private var cardSize: CGSize {
+        let w: CGFloat = ratio < 1.0 ? 128 : 176
+        let h = w / ratio
+        return CGSize(width: w, height: min(h, 210))
+    }
+
+    private var restingCenter: CGPoint {
+        let pad: CGFloat = 12
+        let topMargin = safeInsets.top + 54
+        let bottomMargin = safeInsets.bottom + 116
+        let minX = pad + cardSize.width / 2
+        let maxX = max(minX, bounds.width - pad - cardSize.width / 2)
+        let minY = topMargin + cardSize.height / 2
+        let maxY = max(minY, bounds.height - bottomMargin - cardSize.height / 2)
+        return CGPoint(x: cornerRight ? maxX : minX, y: cornerBottom ? maxY : minY)
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black
+            PlayerLayerView(player: model.player, fill: true) { layer in
+                model.attachPiP(to: layer, autoStart: true)
+            }
+            SubtitleOverlay(video: item.video, currentTime: model.currentTime, compact: true)
+                .frame(maxHeight: .infinity, alignment: .bottom)
+                .padding(.bottom, 30)
+        }
+        .frame(width: cardSize.width, height: cardSize.height)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.white.opacity(0.22), lineWidth: 1)
+        )
+        .overlay(alignment: .topTrailing) {
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 24, height: 24)
+                    .background(Color.black.opacity(0.65), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .padding(6)
+        }
+        .overlay(alignment: .bottomLeading) {
+            Button { model.togglePlayPause() } label: {
+                Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 24, height: 24)
+                    .background(Color.black.opacity(0.65), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .padding(6)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            Button { prefs.toggleMute() } label: {
+                Image(systemName: prefs.speakerIcon)
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 24, height: 24)
+                    .background(Color.black.opacity(0.65), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .padding(6)
+        }
+        .shadow(color: .black.opacity(0.35), radius: 12, y: 6)
+        .position(
+            x: restingCenter.x + dragOffset.width,
+            y: restingCenter.y + dragOffset.height
+        )
+        .onTapGesture(perform: onExpand)
+        .gesture(
+            DragGesture()
+                .onChanged { v in dragOffset = v.translation }
+                .onEnded { v in
+                    let finalX = restingCenter.x + v.predictedEndTranslation.width
+                    let finalY = restingCenter.y + v.predictedEndTranslation.height
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                        cornerRight = finalX >= bounds.width / 2
+                        cornerBottom = finalY >= bounds.height / 2
+                        dragOffset = .zero
+                    }
+                }
+        )
+        .onAppear {
+            if model.canPiP { VideoPrefs.shared.applySession(forPiP: true) }
+            model.claimPlayback(owner: pipOwnerID)
+        }
+        .onDisappear {
+            if VideoCoordinator.shared.fullScreenURL != item.video.url && !model.isPiPActive {
+                model.releasePlayback(owner: pipOwnerID)
+            }
+        }
+    }
 }

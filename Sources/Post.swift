@@ -35,6 +35,17 @@ struct Post: Identifiable, Hashable, Codable {
     var linkPreview: LinkPreview? = nil
     var bskyFeedContext: String? = nil
     var bskyFeedURI: String? = nil
+
+    var authorProfile: UserProfile {
+        let prefix = network == .x ? "x" : "bsky"
+        return UserProfile(
+            id: "\(prefix):\(authorHandle.lowercased())",
+            network: network,
+            handle: authorHandle,
+            name: authorName,
+            avatarURL: avatarURL
+        )
+    }
 }
 
 struct LinkPreview: Hashable, Codable {
@@ -75,6 +86,17 @@ struct QuotedPost: Hashable, Codable {
              text: text, createdAt: date, replyCount: replyCount, repostCount: repostCount, likeCount: likeCount,
              images: images, videos: videos, url: url, cid: cid, rootURI: id, rootCID: cid)
     }
+
+    var authorProfile: UserProfile {
+        let prefix = network == .x ? "x" : "bsky"
+        return UserProfile(
+            id: "\(prefix):\(handle.lowercased())",
+            network: network,
+            handle: handle,
+            name: name,
+            avatarURL: avatar
+        )
+    }
 }
 
 struct PostVideo: Hashable, Identifiable, Codable {
@@ -107,6 +129,33 @@ struct UserProfile: Identifiable, Hashable, Codable {
     var postsCount: Int? = nil
     var bannerURL: URL? = nil
     var verified: Bool = false
+
+    /// Upgrades thumbnail avatar URLs (e.g. Twitter `_normal` / `_400x400`) to original full resolution.
+    var fullResAvatarURL: URL? {
+        guard let url = avatarURL else { return nil }
+        let s = url.absoluteString
+        if s.contains("pbs.twimg.com/profile_images/") {
+            for suffix in ["_normal.", "_bigger.", "_mini.", "_200x200.", "_400x400."] {
+                if s.contains(suffix), let upgraded = URL(string: s.replacingOccurrences(of: suffix, with: ".")) {
+                    return upgraded
+                }
+            }
+        }
+        return url
+    }
+
+    /// Ensures Twitter profile banners load at highest resolution (`1500x500`) in the showcase viewer.
+    var fullResBannerURL: URL? {
+        guard let url = bannerURL else { return nil }
+        let s = url.absoluteString
+        if s.contains("pbs.twimg.com/profile_banners/") && !s.hasSuffix("/1500x500") {
+            let parts = s.split(separator: "/")
+            if parts.count == 5, let upgraded = URL(string: s + "/1500x500") {
+                return upgraded
+            }
+        }
+        return url
+    }
 }
 
 enum SearchTab: String, CaseIterable, Identifiable {

@@ -7,6 +7,7 @@ struct PostRow: View {
     var onOpen: () -> Void = {}
     var onReply: () -> Void = {}
     @EnvironmentObject var theme: Theme
+    @Environment(\.openProfile) private var openProfile
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -19,7 +20,10 @@ struct PostRow: View {
                 .foregroundStyle(.secondary)
             }
             HStack(alignment: .top, spacing: 10) {
-                Avatar(url: post.avatarURL, size: 44)
+                Button { openProfile(post.authorProfile) } label: {
+                    Avatar(url: post.avatarURL, size: 44)
+                }
+                .buttonStyle(.plain)
                 VStack(alignment: .leading, spacing: 4) {
                     header
                     if !post.text.isEmpty {
@@ -46,8 +50,14 @@ struct PostRow: View {
 
     private var header: some View {
         HStack(spacing: 4) {
-            Text(post.authorName).fontWeight(.bold).lineLimit(1).layoutPriority(1)
-            Text("@\(post.authorHandle)").foregroundStyle(.secondary).lineLimit(1)
+            Button { openProfile(post.authorProfile) } label: {
+                HStack(spacing: 4) {
+                    Text(post.authorName).fontWeight(.bold).lineLimit(1).layoutPriority(1)
+                    Text("@\(post.authorHandle)").foregroundStyle(.secondary).lineLimit(1)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
             Text("· \(shortAge(post.createdAt))").foregroundStyle(.secondary).lineLimit(1).fixedSize()
             Spacer(minLength: 4)
             NetworkBadge(network: post.network)

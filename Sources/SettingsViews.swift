@@ -5,9 +5,10 @@ struct SettingsView: View {
     @EnvironmentObject var theme: Theme
     @State private var showXLogin = false
     @State private var showBskyLogin = false
+    @State private var path = NavigationPath()
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
                 Section("Accounts") {
                     HStack {
@@ -78,9 +79,12 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .navigationDestination(for: PostRoute.self) { PostDetailView(route: $0).toolbar(.hidden, for: .tabBar) }
+            .navigationDestination(for: UserProfile.self) { ProfileView(initialProfile: $0).toolbar(.hidden, for: .tabBar) }
             .sheet(isPresented: $showXLogin) { XLoginSheet() }
             .sheet(isPresented: $showBskyLogin) { BskyLoginSheet() }
         }
+        .environment(\.openPost, { path.append($0) })
+        .environment(\.openProfile, { path.append($0) })
     }
 }
 

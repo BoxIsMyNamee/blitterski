@@ -35,6 +35,7 @@ struct RootView: View {
                 Task { await store.refreshIfStale(f) }
             }
             .sheet(isPresented: $nav.showCompose) { ComposeView() }
+            .overlay { InAppPiPOverlay() }
             .overlay(alignment: .top) {
                 if let t = store.toast {
                     Text(t)
@@ -167,10 +168,18 @@ private struct OpenPostKey: EnvironmentKey {
     static let defaultValue: (PostRoute) -> Void = { _ in }
 }
 
+private struct OpenProfileKey: EnvironmentKey {
+    static let defaultValue: (UserProfile) -> Void = { _ in }
+}
+
 extension EnvironmentValues {
     var openPost: (PostRoute) -> Void {
         get { self[OpenPostKey.self] }
         set { self[OpenPostKey.self] = newValue }
+    }
+    var openProfile: (UserProfile) -> Void {
+        get { self[OpenProfileKey.self] }
+        set { self[OpenProfileKey.self] = newValue }
     }
 }
 
@@ -179,7 +188,7 @@ struct HomeView: View {
     @EnvironmentObject var theme: Theme
     @EnvironmentObject var nav: Nav
     let openSettings: () -> Void
-    @State private var path: [PostRoute] = []
+    @State private var path = NavigationPath()
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -204,14 +213,16 @@ struct HomeView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: PostRoute.self) { PostDetailView(route: $0).toolbar(.hidden, for: .tabBar) }
+            .navigationDestination(for: UserProfile.self) { ProfileView(initialProfile: $0).toolbar(.hidden, for: .tabBar) }
         }
         .environment(\.openPost, { path.append($0) })
+        .environment(\.openProfile, { path.append($0) })
         .onAppear(perform: ensureSelection)
         .onChange(of: config.shown) { _ in ensureSelection() }
-        .onChange(of: path) { p in if nav.tab == 0 { nav.hideBars = !p.isEmpty } }
+        .onChange(of: path.count) { count in if nav.tab == 0 { nav.hideBars = count > 0 } }
         .onChange(of: nav.tab) { t in if t == 0 { nav.hideBars = !path.isEmpty } }
         .onChange(of: nav.scrollToTop) { _ in
-            if nav.tab == 0 && !path.isEmpty { path.removeAll() }
+            if nav.tab == 0 && !path.isEmpty { path = NavigationPath() }
         }
     }
 

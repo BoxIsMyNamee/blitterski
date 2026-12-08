@@ -276,21 +276,16 @@ final class FeedStore: ObservableObject {
         return posts.filter { !hiddenPostIDs.contains($0.id) && seen.insert($0.id).inserted }
     }
 
-    /// Interleaves Twitter and Bluesky posts evenly across the batch without throwing away fetched posts
-    /// when one side returns a smaller page.
+    /// Alternates Twitter and Bluesky posts 1:1 so neither network dominates the Combined feed,
+    /// then appends any remaining tail from whichever side returned more posts.
     private static func mix(_ x: [Post], _ b: [Post]) -> [Post] {
         if x.isEmpty || b.isEmpty { return x + b }
         var out: [Post] = []
         out.reserveCapacity(x.count + b.count)
-        var ix = 0, ib = 0
-        while ix < x.count || ib < b.count {
-            if ix < x.count && (ib >= b.count || Double(ix) / Double(x.count) <= Double(ib) / Double(b.count)) {
-                out.append(x[ix])
-                ix += 1
-            } else if ib < b.count {
-                out.append(b[ib])
-                ib += 1
-            }
+        let n = max(x.count, b.count)
+        for i in 0..<n {
+            if i < x.count { out.append(x[i]) }
+            if i < b.count { out.append(b[i]) }
         }
         return out
     }
@@ -334,71 +329,30 @@ final class FeedStore: ObservableObject {
             var blist: [Post] = []
             var newCursors: [String: String] = [:]
             if bskyHandle != nil {
-                let seenBsky = Set(Self.loadSeenBsky())
                 for f in bsrc {
-                    if more && old[f.id] == nil { continue } // that source is exhausted
-                    var cur = more ? old[f.id] : nil
-                    var collected: [Post] = []
-                    // On fresh refresh, dig up to 3 pages deep if needed so we surface unseen Bluesky posts
-                    // instead of repeating the same top posts every restart.
-                    let maxPages = more ? 1 : 3
-                    for page in 0..<maxPages {
-                        do {
-                            let r = f.kind == .bskyTimeline
-                                ? try await bsky.timeline(cursor: cur)
-                                : try await bsky.feed(uri: f.generatorURI ?? "", cursor: cur)
-                            collected += r.posts
-                            cur = r.cursor
-                            let unseenCount = collected.filter { !$0.isReply && !seenBsky.contains($0.id) }.count
-                            if cur == nil || unseenCount >= 20 || page == maxPages - 1 { break }
-                        } catch {
-                            if page == 0 { errors.append(error) }
-                            break
-                        }
+                    do {
+                        let r = f.kind == .bskyTimeline
+                            ? try await bsky.timeline(cursor: more ? old[f.id] : nil)
+                            : try await bsky.feed(uri: f.generatorURI ?? "", cursor: more ? old[f.id] : nil)
+                        blist += r.posts
+                        if let c = r.cursor { newCursors[f.id] = c }
+                    } catch {
+                        errors.append(error)
                     }
-                    blist += collected
-                    if let c = cur { newCursors[f.id] = c }
                 }
             }
-            // Several Twitter sources take turns; Bluesky prioritizes unseen posts (shuffled) so
-            // restarts and refreshes don't keep showing the same Bluesky posts.
+            // Several Twitter sources take turns; Bluesky is shuffled so refresh feels fresh.
             // Keep Combined focused on original posts (and reposts of them) by dropping replies.
             var xs: [Post] = []
             let longest = xlists.map(\.count).max() ?? 0
             for i in 0..<longest { for l in xlists where i < l.count { xs.append(l[i]) } }
             let cleanX = Self.unique(xs).filter { !$0.isReply }
-            let uniqueB = Self.unique(blist).filter { !$0.isReply }
-            let seenBsky = Set(Self.loadSeenBsky())
-            let unseenB = uniqueB.filter { !seenBsky.contains($0.id) }.shuffled()
-            let repeatB = uniqueB.filter { seenBsky.contains($0.id) }.shuffled()
-            let cleanB = unseenB + repeatB
-            if !more {
-                Self.markSeenBsky(Array(cleanB.prefix(25).map(\.id)))
-            }
+            let cleanB = Self.unique(blist).filter { !$0.isReply }.shuffled()
             let merged = Self.mix(cleanX, cleanB)
             if merged.isEmpty, let e = errors.first { throw e }
             let enc = (try? JSONEncoder().encode(newCursors)).flatMap { String(data: $0, encoding: .utf8) }
             return (merged, newCursors.isEmpty ? nil : enc)
         }
-    }
-
-    private static let seenBskyKey = "bsky.seen.ids"
-
-    private static func loadSeenBsky() -> [String] {
-        UserDefaults.standard.stringArray(forKey: seenBskyKey) ?? []
-    }
-
-    private static func markSeenBsky(_ ids: [String]) {
-        guard !ids.isEmpty else { return }
-        var list = loadSeenBsky()
-        var set = Set(list)
-        for id in ids where set.insert(id).inserted {
-            list.append(id)
-        }
-        if list.count > 400 {
-            list = Array(list.suffix(400))
-        }
-        UserDefaults.standard.set(list, forKey: seenBskyKey)
     }
 
     private func fetchOptionalX(_ op: XOp, more: Bool) async -> ([Post], Error?) {

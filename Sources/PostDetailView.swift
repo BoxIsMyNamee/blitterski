@@ -5,6 +5,7 @@ struct PostDetailView: View {
     @EnvironmentObject var store: FeedStore
     @EnvironmentObject var theme: Theme
     @Environment(\.openPost) private var openPost
+    @Environment(\.openProfile) private var openProfile
     @State private var text = ""
     @State private var sending = false
     @State private var error: String?
@@ -143,11 +144,17 @@ struct PostDetailView: View {
 
     private func authorRow(_ post: Post) -> some View {
         HStack(spacing: 10) {
-            Avatar(url: post.avatarURL, size: 48)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(post.authorName).font(.headline).lineLimit(1)
-                Text("@\(post.authorHandle)").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+            Button { openProfile(post.authorProfile) } label: {
+                HStack(spacing: 10) {
+                    Avatar(url: post.avatarURL, size: 48)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(post.authorName).font(.headline).lineLimit(1)
+                        Text("@\(post.authorHandle)").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             Spacer()
             NetworkBadge(network: post.network)
         }

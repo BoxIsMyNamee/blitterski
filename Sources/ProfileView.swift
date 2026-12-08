@@ -1,21 +1,38 @@
 import SwiftUI
 
-/// Profile screen for a Twitter or Bluesky account, styled with a banner header,
-/// overlapping ringed avatar, bio, follower stats, and smooth skeleton loading.
+private enum ProfileTab: String, CaseIterable, Identifiable {
+    case posts = "Posts"
+    case replies = "Replies"
+    case media = "Media"
+    var id: String { rawValue }
+}
+
+private struct ProfileMediaShowcase: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+/// Full-featured profile screen for a Twitter or Bluesky account:
+/// edge-to-edge tappable banner, overlapping ringed tappable PFP (both open full-res in `GalleryView`),
+/// bio with links, follower/following/post stats, and Posts / Replies / Media tabs.
 struct ProfileView: View {
     let initialProfile: UserProfile
     @EnvironmentObject var store: FeedStore
     @EnvironmentObject var theme: Theme
     @Environment(\.openPost) private var openPost
     @State private var isVisible = true
+    @State private var selectedTab: ProfileTab = .posts
+    @State private var showcase: ProfileMediaShowcase?
 
     var body: some View {
         let profile = store.resolvedProfile(initialProfile)
         let state = store.profileState(for: initialProfile)
+        let filtered = filteredPosts(from: state.posts)
 
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 header(profile)
+                tabBar
                 Divider()
 
                 if state.loading && state.posts.isEmpty {
@@ -33,9 +50,9 @@ struct ProfileView: View {
                     .frame(maxWidth: .infinity)
                     .padding(28)
                     .transition(.opacity)
-                } else if state.loadedOnce && state.posts.isEmpty {
+                } else if state.loadedOnce && filtered.isEmpty {
                     VStack(spacing: 6) {
-                        Text("No posts to show")
+                        Text(emptyMessage)
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
                         Button("Refresh") { Task { await store.loadProfile(initialProfile) } }
@@ -45,8 +62,11 @@ struct ProfileView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 36)
                     .transition(.opacity)
+                } else if selectedTab == .media {
+                    mediaGrid(filtered)
+                        .transition(.opacity)
                 } else {
-                    ForEach(state.posts) { p in
+                    ForEach(filtered) { p in
                         SwipeRow(liked: p.liked,
                                  onLike: { Task { await store.toggleLike(p) } }) {
                             PostRow(post: p,
@@ -60,9 +80,10 @@ struct ProfileView: View {
                 }
             }
             .animation(.easeOut(duration: 0.2), value: state.loading)
-            .animation(.easeOut(duration: 0.2), value: state.posts.count)
+            .animation(.easeOut(duration: 0.2), value: selectedTab)
+            .animation(.easeOut(duration: 0.2), value: filtered.count)
         }
-        .environment(\.mediaActive, isVisible)
+        .environment(\.mediaActive, isVisible && showcase == nil)
         .onAppear { isVisible = true }
         .onDisappear { isVisible = false }
         .navigationTitle(profile.name)
@@ -70,17 +91,40 @@ struct ProfileView: View {
         .refreshable { await store.loadProfile(initialProfile) }
         .task(id: initialProfile.id) { await store.loadProfile(initialProfile) }
         .task(id: state.posts.count) {
-            let urls = [profile.avatarURL, profile.bannerURL].compactMap { $0 }
+            let urls = [profile.avatarURL, profile.fullResAvatarURL, profile.bannerURL, profile.fullResBannerURL].compactMap { $0 }
                 + state.posts.prefix(40).flatMap { p in
                     [p.avatarURL].compactMap { $0 } + p.images + p.videos.compactMap(\.poster)
                 }
             await ImageLoader.shared.prefetch(urls)
         }
+        .fullScreenCover(item: $showcase) { item in
+            GalleryView(urls: [item.url], index: 0)
+        }
+    }
+
+    private func filteredPosts(from posts: [Post]) -> [Post] {
+        switch selectedTab {
+        case .posts:
+            let nonReplies = posts.filter { !$0.isReply }
+            return nonReplies.isEmpty ? posts : nonReplies
+        case .replies:
+            return posts
+        case .media:
+            return posts.filter { !$0.images.isEmpty || !$0.videos.isEmpty }
+        }
+    }
+
+    private var emptyMessage: String {
+        switch selectedTab {
+        case .posts: return "No posts to show"
+        case .replies: return "No replies to show"
+        case .media: return "No media posts yet"
+        }
     }
 
     private func header(_ p: UserProfile) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Banner (or clean subtle gradient fallback)
+            // Tappable full-width banner -> opens full-res in showcase theater
             ZStack {
                 if let banner = p.bannerURL {
                     Color.clear
@@ -88,35 +132,70 @@ struct ProfileView: View {
                         .clipped()
                 } else {
                     LinearGradient(
-                        colors: [theme.accent.opacity(0.32), theme.accent.opacity(0.08), Color(.secondarySystemBackground)],
+                        colors: [theme.accent.opacity(0.36), theme.accent.opacity(0.10), Color(.secondarySystemBackground)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 }
             }
-            .frame(height: 120)
+            .frame(height: 144)
             .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if let url = p.fullResBannerURL {
+                    showcase = ProfileMediaShowcase(url: url)
+                }
+            }
 
-            // Overlapping avatar + right-aligned network icon
+            // Overlapping tappable avatar -> opens full-res in showcase theater
             HStack(alignment: .bottom) {
-                Avatar(url: p.avatarURL, size: 76)
-                    .padding(3.5)
-                    .background(Color(.systemBackground), in: Circle())
-                    .offset(y: -36)
-                    .padding(.bottom, -36)
+                Button {
+                    if let url = p.fullResAvatarURL {
+                        showcase = ProfileMediaShowcase(url: url)
+                    }
+                } label: {
+                    Avatar(url: p.avatarURL, size: 82)
+                        .padding(3.5)
+                        .background(Color(.systemBackground), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .offset(y: -40)
+                .padding(.bottom, -40)
+
                 Spacer()
+
                 HStack(spacing: 8) {
+                    Button {
+                        UIPasteboard.general.string = "@\(p.handle)"
+                        store.toast = "Copied @\(p.handle)"
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, height: 34)
+                            .background(Color.secondary.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+
                     if let url = profileWebURL(p) {
-                        Link(destination: url) {
-                            Image(systemName: "arrow.up.right.square")
+                        ShareLink(item: url) {
+                            Image(systemName: "square.and.arrow.up")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
-                                .frame(width: 32, height: 32)
+                                .frame(width: 34, height: 34)
+                                .background(Color.secondary.opacity(0.14), in: Circle())
+                        }
+                        Link(destination: url) {
+                            Image(systemName: "safari")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 34, height: 34)
                                 .background(Color.secondary.opacity(0.14), in: Circle())
                         }
                     }
+
                     NetworkBadge(network: p.network)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 34, height: 34)
                         .background(Color.secondary.opacity(0.14), in: Circle())
                 }
                 .padding(.top, 10)
@@ -158,9 +237,83 @@ struct ProfileView: View {
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.top, 8)
-            .padding(.bottom, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 12)
         }
+    }
+
+    private var tabBar: some View {
+        HStack(spacing: 0) {
+            ForEach(ProfileTab.allCases) { tab in
+                let active = selectedTab == tab
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { selectedTab = tab }
+                } label: {
+                    VStack(spacing: 8) {
+                        Text(tab.rawValue)
+                            .font(.subheadline.weight(active ? .semibold : .regular))
+                            .foregroundStyle(active ? .primary : .secondary)
+                        Capsule()
+                            .fill(active ? theme.accent : Color.clear)
+                            .frame(height: 2.5)
+                            .padding(.horizontal, 18)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 6)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func mediaGrid(_ posts: [Post]) -> some View {
+        let cols = [
+            GridItem(.flexible(), spacing: 2),
+            GridItem(.flexible(), spacing: 2),
+            GridItem(.flexible(), spacing: 2),
+        ]
+        return LazyVGrid(columns: cols, spacing: 2) {
+            ForEach(posts) { post in
+                let thumbURL = post.images.first ?? post.videos.first?.poster
+                let isVideo = !post.videos.isEmpty
+                let extraCount = post.images.count > 1 ? post.images.count : 0
+                Button {
+                    openPost(PostRoute(postID: post.id, focusReply: false))
+                } label: {
+                    Color.secondary.opacity(0.15)
+                        .aspectRatio(1, contentMode: .fit)
+                        .overlay {
+                            if let thumbURL {
+                                CachedImage(url: thumbURL, fill: true)
+                            } else {
+                                Image(systemName: isVideo ? "video.fill" : "photo")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .clipped()
+                        .overlay(alignment: .topTrailing) {
+                            if isVideo {
+                                Image(systemName: "play.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.white)
+                                    .padding(5)
+                                    .background(Color.black.opacity(0.6), in: Circle())
+                                    .padding(6)
+                            } else if extraCount > 1 {
+                                Text("\(extraCount)")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(Color.black.opacity(0.6), in: Capsule())
+                                    .padding(6)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.top, 2)
     }
 
     private func profileWebURL(_ p: UserProfile) -> URL? {

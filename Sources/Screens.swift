@@ -82,6 +82,7 @@ struct SearchView: View {
             }
         }
         .environment(\.openPost, { path.append($0) })
+        .environment(\.openProfile, { path.append($0) })
         .environment(\.mediaActive, nav.tab == 1 && !nav.hideBars)
         .task(id: posts.count + store.searchUsers.count + store.searchSuggestions.count) {
             let urls = (store.searchUsers + store.searchSuggestions).prefix(30).compactMap(\.avatarURL)
@@ -454,7 +455,7 @@ struct SearchView: View {
 struct NotificationsView: View {
     @EnvironmentObject var store: FeedStore
     @EnvironmentObject var nav: Nav
-    @State private var path: [PostRoute] = []
+    @State private var path = NavigationPath()
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -479,6 +480,14 @@ struct NotificationsView: View {
                     Button {
                         if let id = n.postID, store.post(id: id) != nil {
                             path.append(PostRoute(postID: id, focusReply: false))
+                        } else if !n.handle.isEmpty {
+                            path.append(UserProfile(
+                                id: "bsky:\(n.handle.lowercased())",
+                                network: .bluesky,
+                                handle: n.handle,
+                                name: n.name,
+                                avatarURL: n.avatar
+                            ))
                         }
                     } label: { row(n) }
                     .buttonStyle(.plain)
@@ -495,12 +504,14 @@ struct NotificationsView: View {
             .navigationTitle("Notifications")
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: PostRoute.self) { PostDetailView(route: $0).toolbar(.hidden, for: .tabBar) }
+            .navigationDestination(for: UserProfile.self) { ProfileView(initialProfile: $0).toolbar(.hidden, for: .tabBar) }
         }
         .environment(\.openPost, { path.append($0) })
-        .onChange(of: path) { p in if nav.tab == 2 { nav.hideBars = !p.isEmpty } }
+        .environment(\.openProfile, { path.append($0) })
+        .onChange(of: path.count) { count in if nav.tab == 2 { nav.hideBars = count > 0 } }
         .onChange(of: nav.tab) { t in if t == 2 { nav.hideBars = !path.isEmpty } }
         .onChange(of: nav.scrollToTop) { _ in
-            if nav.tab == 2 && !path.isEmpty { path.removeAll() }
+            if nav.tab == 2 && !path.isEmpty { path = NavigationPath() }
         }
     }
 
