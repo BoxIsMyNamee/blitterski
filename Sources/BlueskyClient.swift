@@ -205,6 +205,7 @@ actor BlueskyClient {
         if id.hasPrefix("@") { id.removeFirst() }
         var req = URLRequest(url: URL(string: base + "com.atproto.server.createSession")!)
         req.httpMethod = "POST"
+        req.timeoutInterval = 20
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["identifier": id, "password": password])
         let (data, resp) = try await URLSession.shared.data(for: req)
@@ -576,6 +577,7 @@ actor BlueskyClient {
             var comps = URLComponents(string: base + method)!
             if !query.isEmpty { comps.queryItems = query }
             var req = URLRequest(url: comps.url!)
+            req.timeoutInterval = 20
             req.setValue("Bearer \(s.accessJwt)", forHTTPHeaderField: "Authorization")
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -622,6 +624,7 @@ actor BlueskyClient {
             guard let s = session else { throw BskyError.notLoggedIn }
             var req = URLRequest(url: URL(string: base + method)!)
             req.httpMethod = "POST"
+            req.timeoutInterval = 20
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("Bearer \(s.accessJwt)", forHTTPHeaderField: "Authorization")
             if let proxy {
@@ -653,6 +656,7 @@ actor BlueskyClient {
         let task = Task<BskySession, Error> {
             var req = URLRequest(url: URL(string: baseURL + "com.atproto.server.refreshSession")!)
             req.httpMethod = "POST"
+            req.timeoutInterval = 20
             req.setValue("Bearer \(s.refreshJwt)", forHTTPHeaderField: "Authorization")
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0

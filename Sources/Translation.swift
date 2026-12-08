@@ -140,6 +140,8 @@ final class Translator: ObservableObject {
             } else {
                 errors[postID] = "Empty translation response"
             }
+        } catch is CancellationError {
+            return
         } catch {
             errors[postID] = error.localizedDescription
         }
@@ -273,11 +275,17 @@ final class VideoSubtitleService: ObservableObject {
     func activeText(for url: URL, at seconds: Double) -> String? {
         guard let cues = cuesByURL[url], !cues.isEmpty else { return nil }
         for c in cues {
-            if seconds >= c.start - 0.15 && seconds <= c.end + 0.2 {
+            if c.start - 0.15 > seconds { break }
+            if seconds <= c.end + 0.2 {
                 return c.text
             }
         }
         return nil
+    }
+
+    private func recordDiskMiss(_ url: URL) {
+        if diskMisses.count > 500 { diskMisses.removeAll(keepingCapacity: true) }
+        diskMisses.insert(url)
     }
 
     /// Pre-generates subtitles in the background for upcoming videos on the feed (up to 2 concurrent)
@@ -292,7 +300,7 @@ final class VideoSubtitleService: ObservableObject {
                     cuesByURL[keyURL] = disk
                     continue
                 }
-                diskMisses.insert(keyURL)
+                recordDiskMiss(keyURL)
             }
             queuedURLs.insert(keyURL)
             prefetchQueue.append(v)

@@ -320,6 +320,7 @@ final class VideoPlayerModel: ObservableObject {
 
         player.automaticallyWaitsToMinimizeStalling = true
         let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = 5.0
 
         item.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
@@ -551,6 +552,9 @@ final class VideoPlayerModel: ObservableObject {
         }
         clearItemObservers()
         bag.removeAll()
+        activeOwnerID = nil
+        isPlaying = false
+        isBuffering = false
         pipController = nil
         pipDelegate = nil
         player.pause()

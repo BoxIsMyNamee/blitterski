@@ -66,6 +66,7 @@ struct ProfileView: View {
                     mediaGrid(filtered)
                         .transition(.opacity)
                 } else {
+                    let lastID = filtered.last?.id
                     ForEach(filtered) { p in
                         SwipeRow(liked: p.liked,
                                  onLike: { Task { await store.toggleLike(p) } }) {
@@ -74,9 +75,17 @@ struct ProfileView: View {
                                     onReply: { openPost(PostRoute(postID: p.id, focusReply: true)) })
                                 .padding(EdgeInsets(top: 12, leading: 14, bottom: 10, trailing: 14))
                         }
+                        .onAppear {
+                            if p.id == lastID {
+                                Task { await store.loadMoreProfile(initialProfile) }
+                            }
+                        }
                         Divider()
                     }
                     .transition(.opacity)
+                    if state.loading && !filtered.isEmpty {
+                        ProgressView().frame(maxWidth: .infinity).padding()
+                    }
                 }
             }
             .animation(.easeOut(duration: 0.2), value: state.loading)

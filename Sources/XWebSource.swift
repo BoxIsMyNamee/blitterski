@@ -58,6 +58,17 @@ final class XWebSource: NSObject, WKScriptMessageHandler {
     })();
     """
 
+    private final class WeakHandler: NSObject, WKScriptMessageHandler {
+        weak var target: XWebSource?
+        init(_ t: XWebSource) { target = t }
+        func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
+            guard let d = m.body as? [String: Any],
+                  let url = d["url"] as? String,
+                  let body = d["body"] as? String else { return }
+            Task { @MainActor in self.target?.handle(url: url, body: body) }
+        }
+    }
+
     override init() {
         let cfg = WKWebViewConfiguration()
         let ucc = WKUserContentController()
@@ -69,7 +80,7 @@ final class XWebSource: NSObject, WKScriptMessageHandler {
         webView.alpha = 0.01
         webView.isUserInteractionEnabled = false
         super.init()
-        ucc.add(self, name: "xcapture")
+        ucc.add(WeakHandler(self), name: "xcapture")
 
         // The hidden timeline webview only needs GraphQL JSON, not images/videos/fonts.
         WKContentRuleListStore.default().compileContentRuleList(
@@ -99,7 +110,9 @@ final class XWebSource: NSObject, WKScriptMessageHandler {
     private func attach() {
         guard webView.superview == nil else { return }
         let window = UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+            .compactMap { $0 as? UIWindowScene }
+            .compactMap { $0.keyWindow ?? $0.windows.first }
+            .first
         window?.addSubview(webView)
     }
 
@@ -107,56 +120,66 @@ final class XWebSource: NSObject, WKScriptMessageHandler {
     func fetch(_ op: XOp, loadMore: Bool) async throws -> [Post] {
         await lock.acquire()
         defer { lock.release() }
+        try Task.checkCancellation()
         attach()
         await XSession.ensureCookies()
+        try Task.checkCancellation()
         wanted = op
         let reload = !loadMore || currentOp != op
+        let token = UUID()
 
-        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[Post], Error>) in
-            pending = cont
-            let token = UUID()
-            pendingToken = token
-            triedTab = false
-            if reload {
-                webView.load(URLRequest(url: URL(string: "https://x.com/home")!))
-            } else {
-                webView.evaluateJavaScript("window.scrollTo(0, document.body.scrollHeight);", completionHandler: nil)
-            }
-            Task { @MainActor in
-                // X's infinite scroll sometimes ignores a single scroll; nudge it again while we wait.
-                for i in 0..<7 {
-                    try? await Task.sleep(nanoseconds: 4_000_000_000)
-                    guard self.pendingToken == token, self.pending != nil else { return }
-                    let path = self.webView.url?.path.lowercased() ?? ""
-                    if path.contains("/login") || path.contains("/i/flow/login") {
-                        if let p = self.pending {
-                            self.pending = nil
-                            p.resume(throwing: XError.notLoggedIn)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[Post], Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                pending = cont
+                pendingToken = token
+                triedTab = false
+                if reload {
+                    webView.load(URLRequest(url: URL(string: "https://x.com/home")!))
+                } else {
+                    webView.evaluateJavaScript("window.scrollTo(0, document.body.scrollHeight);", completionHandler: nil)
+                }
+                Task { @MainActor [weak self] in
+                    // X's infinite scroll sometimes ignores a single scroll; nudge it again while we wait.
+                    for i in 0..<7 {
+                        try? await Task.sleep(nanoseconds: 4_000_000_000)
+                        guard let self, self.pendingToken == token, self.pending != nil else { return }
+                        let path = self.webView.url?.path.lowercased() ?? ""
+                        if path.contains("/login") || path.contains("/i/flow/login") {
+                            if let p = self.pending {
+                                self.pending = nil
+                                p.resume(throwing: XError.notLoggedIn)
+                            }
+                            return
                         }
-                        return
+                        if reload && !self.triedTab {
+                            self.triedTab = true
+                            self.clickTab(self.wanted)
+                        } else if !reload && i < 5 {
+                            self.webView.evaluateJavaScript(
+                                "window.scrollBy(0, -400); setTimeout(()=>window.scrollTo(0, document.body.scrollHeight), 200);",
+                                completionHandler: nil)
+                        }
                     }
-                    if reload && !self.triedTab {
-                        self.triedTab = true
-                        self.clickTab(self.wanted)
-                    } else if !reload && i < 5 {
-                        self.webView.evaluateJavaScript(
-                            "window.scrollBy(0, -400); setTimeout(()=>window.scrollTo(0, document.body.scrollHeight), 200);",
-                            completionHandler: nil)
+                    if let self, self.pendingToken == token, let p = self.pending {
+                        self.pending = nil
+                        p.resume(throwing: XError.timeout)
                     }
                 }
-                if self.pendingToken == token, let p = self.pending {
-                    self.pending = nil
-                    p.resume(throwing: XError.timeout)
-                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.pendingToken == token, let p = self.pending else { return }
+                self.pending = nil
+                p.resume(throwing: CancellationError())
             }
         }
     }
 
-    func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let d = message.body as? [String: Any],
-              let url = d["url"] as? String, let body = d["body"] as? String else { return }
-        handle(url: url, body: body)
-    }
+    func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {}
 
     private func handle(url: String, body: String) {
         guard let m = url.range(of: #"/graphql/[^/]+/(HomeLatestTimeline|HomeTimeline)"#, options: .regularExpression)

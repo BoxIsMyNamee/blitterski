@@ -138,6 +138,11 @@ final class FeedStore: ObservableObject {
     }
     @Published private(set) var profiles: [String: UserProfile] = [:]
     @Published private(set) var bookmarks: [Post] = []
+    private var bookmarkedIDs: Set<String> = []
+    private var pendingLikeIDs: Set<String> = []
+    private var pendingRepostIDs: Set<String> = []
+    private var recentThreadIDs: [String] = []
+    private var recentProfileKeys: [String] = []
 
     private var searchTask: Task<Void, Never>?
     private var suggestTask: Task<Void, Never>?
@@ -149,7 +154,9 @@ final class FeedStore: ObservableObject {
     init() {
         xConnected = XSession.load() != nil
         recentSearches = UserDefaults.standard.stringArray(forKey: "search.recent") ?? []
-        bookmarks = Self.readBookmarks()
+        let savedBookmarks = Self.readBookmarks()
+        bookmarks = savedBookmarks
+        bookmarkedIDs = Set(savedBookmarks.map(\.id))
     }
 
     func bootstrap() async {
@@ -646,6 +653,7 @@ final class FeedStore: ObservableObject {
     func loadProfile(_ profile: UserProfile) async {
         let pKey = Self.profileKey(for: profile)
         let key = "profile:\(pKey)"
+        recordProfileAccess(pKey)
         var st = states[key] ?? State()
         st.loading = true
         st.error = nil
@@ -663,6 +671,7 @@ final class FeedStore: ObservableObject {
                 let posts = Self.unique(res.posts)
                 st.posts = posts
                 st.bskyCursor = res.cursor
+                st.canLoadMore = res.cursor != nil
                 st.error = nil
                 registerQuotes(posts)
             case .x:
@@ -673,6 +682,7 @@ final class FeedStore: ObservableObject {
                 }
                 let posts = Self.unique(res.posts)
                 st.posts = posts
+                st.canLoadMore = false
                 st.error = nil
                 registerQuotes(posts)
             }
@@ -686,6 +696,55 @@ final class FeedStore: ObservableObject {
         st.loading = false
         st.loadedOnce = true
         states[key] = st
+    }
+
+    func loadMoreProfile(_ profile: UserProfile) async {
+        guard profile.network == .bluesky else { return }
+        let pKey = Self.profileKey(for: profile)
+        let key = "profile:\(pKey)"
+        var st = states[key] ?? State()
+        guard !st.loading, st.canLoadMore, st.loadedOnce, let cursor = st.bskyCursor else { return }
+        st.loading = true
+        states[key] = st
+        do {
+            let res = try await bsky.authorFeed(actor: profile.handle, cursor: cursor)
+            let known = Set(st.posts.map(\.id))
+            let fresh = Self.unique(res.posts).filter { !known.contains($0.id) }
+            st.posts += fresh
+            st.bskyCursor = res.cursor
+            if fresh.isEmpty || res.cursor == nil { st.canLoadMore = false }
+            registerQuotes(fresh)
+        } catch {
+            // Keep existing posts; user can scroll again later.
+        }
+        st.loading = false
+        states[key] = st
+    }
+
+    private func recordProfileAccess(_ pKey: String) {
+        recentProfileKeys.removeAll { $0 == pKey }
+        recentProfileKeys.append(pKey)
+        if recentProfileKeys.count > 25 {
+            let evicted = recentProfileKeys.removeFirst()
+            states.removeValue(forKey: "profile:\(evicted)")
+        }
+        if profiles.count > 200 {
+            let keep = Set(recentProfileKeys)
+            for k in profiles.keys where !keep.contains(k) {
+                profiles.removeValue(forKey: k)
+                if profiles.count <= 150 { break }
+            }
+        }
+    }
+
+    private func recordThreadAccess(_ postID: String) {
+        recentThreadIDs.removeAll { $0 == postID }
+        recentThreadIDs.append(postID)
+        if recentThreadIDs.count > 25 {
+            let evicted = recentThreadIDs.removeFirst()
+            states.removeValue(forKey: "thread:\(evicted)")
+            states.removeValue(forKey: "parents:\(evicted)")
+        }
     }
 
     func loadNotifications() async {
@@ -760,7 +819,7 @@ final class FeedStore: ObservableObject {
     // MARK: Bookmarks (local, cross-network)
 
     func isBookmarked(_ p: Post) -> Bool {
-        bookmarks.contains { $0.id == p.id }
+        bookmarkedIDs.contains(p.id)
     }
 
     func toggleBookmark(_ p: Post) {
@@ -768,9 +827,11 @@ final class FeedStore: ObservableObject {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         if let idx = bookmarks.firstIndex(where: { $0.id == cur.id }) {
             bookmarks.remove(at: idx)
+            bookmarkedIDs.remove(cur.id)
             toast = "Removed from Bookmarks"
         } else {
             bookmarks.insert(cur, at: 0)
+            bookmarkedIDs.insert(cur.id)
             toast = "Saved to Bookmarks"
         }
         Self.writeBookmarks(bookmarks)
@@ -797,6 +858,7 @@ final class FeedStore: ObservableObject {
     }
 
     func loadThread(_ post: Post) async {
+        recordThreadAccess(post.id)
         let key = "thread:\(post.id)"
         let pKey = "parents:\(post.id)"
         var s = states[key] ?? State()
@@ -854,6 +916,8 @@ final class FeedStore: ObservableObject {
     private func haptic() { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
 
     func toggleLike(_ p: Post) async {
+        guard pendingLikeIDs.insert(p.id).inserted else { return }
+        defer { pendingLikeIDs.remove(p.id) }
         let cur = post(id: p.id) ?? p
         let on = !cur.liked
         haptic()
@@ -879,6 +943,8 @@ final class FeedStore: ObservableObject {
     }
 
     func toggleRepost(_ p: Post) async {
+        guard pendingRepostIDs.insert(p.id).inserted else { return }
+        defer { pendingRepostIDs.remove(p.id) }
         let cur = post(id: p.id) ?? p
         let on = !cur.reposted
         haptic()
@@ -933,6 +999,16 @@ final class FeedStore: ObservableObject {
 
     // MARK: Accounts
 
+    private static func clearFeedDiskCaches() {
+        Task.detached(priority: .utility) {
+            guard let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
+                  let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+            for f in files where f.lastPathComponent.hasPrefix("feed-") && f.pathExtension == "json" {
+                try? FileManager.default.removeItem(at: f)
+            }
+        }
+    }
+
     func connectX(_ creds: XCredentials) {
         Secrets.save(creds, key: XSession.key)
         xConnected = true
@@ -943,6 +1019,9 @@ final class FeedStore: ObservableObject {
         Secrets.clear(key: XSession.key)
         xConnected = false
         states = [:]
+        recentThreadIDs = []
+        recentProfileKeys = []
+        Self.clearFeedDiskCaches()
         let store = WKWebsiteDataStore.default()
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
         let records = await store.dataRecords(ofTypes: types)
@@ -961,6 +1040,12 @@ final class FeedStore: ObservableObject {
         await bsky.logout()
         bskyHandle = nil
         states = [:]
+        notifs = []
+        notifError = nil
+        searchSuggestions = []
+        recentThreadIDs = []
+        recentProfileKeys = []
+        Self.clearFeedDiskCaches()
     }
 
     @discardableResult
@@ -978,9 +1063,17 @@ final class FeedStore: ObservableObject {
         if !more {
             // Persistently hide the post across refreshes and remove it from visible feeds immediately.
             Self.hidePostID(post.id)
-            for key in states.keys where key != "quoted" {
-                states[key]?.posts.removeAll { $0.id == post.id }
+            var next = states
+            var changed = false
+            for (key, var st) in next where key != "quoted" {
+                let before = st.posts.count
+                st.posts.removeAll { $0.id == post.id }
+                if st.posts.count != before {
+                    next[key] = st
+                    changed = true
+                }
             }
+            if changed { states = next }
         }
         switch post.network {
         case .bluesky:

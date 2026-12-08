@@ -492,15 +492,19 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private func attach() {
         guard webView.superview == nil else { return }
         let window = UIApplication.shared.connectedScenes
-            .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+            .compactMap { $0 as? UIWindowScene }
+            .compactMap { $0.keyWindow ?? $0.windows.first }
+            .first
         window?.addSubview(webView)
     }
 
     func run(_ action: XAction, statusURL: URL?) async throws {
         await lock.acquire()
         defer { lock.release() }
+        try Task.checkCancellation()
         attach()
         await XSession.ensureCookies()
+        try Task.checkCancellation()
 
         let op: String
         var text = ""

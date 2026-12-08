@@ -70,7 +70,7 @@ struct SearchView: View {
                 if trimmed.isEmpty {
                     store.clearSearchResults()
                     store.searchQuery = ""
-                } else {
+                } else if trimmed.caseInsensitiveCompare(store.searchQuery) != .orderedSame {
                     store.suggest(trimmed)
                 }
             }

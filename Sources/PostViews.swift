@@ -630,25 +630,29 @@ struct PostLinkPreview: View {
     let post: Post
     @State private var fetched: LinkPreview?
 
-    private var detectedURL: URL? {
-        post.linkPreview == nil ? LinkPreviewLoader.firstPreviewableURL(in: post.text) : nil
-    }
-
     var body: some View {
-        let preview = post.linkPreview ?? fetched ?? detectedURL.flatMap { LinkPreviewLoader.shared.cached($0) }
+        let detected = post.linkPreview == nil ? LinkPreviewLoader.firstPreviewableURL(in: post.text) : nil
+        let validFetched = (fetched?.url == detected) ? fetched : nil
+        let preview = post.linkPreview ?? validFetched ?? detected.flatMap { LinkPreviewLoader.shared.cached($0) }
         Group {
             if let preview {
                 LinkPreviewCard(preview: preview)
             }
         }
         .task(id: post.id) {
-            guard post.linkPreview == nil, let url = detectedURL else { return }
+            guard post.linkPreview == nil, let url = detected else {
+                if fetched != nil { fetched = nil }
+                return
+            }
             if let cached = LinkPreviewLoader.shared.cached(url) {
                 fetched = cached
                 return
             }
+            if fetched?.url != url { fetched = nil }
             guard !LinkPreviewLoader.shared.hasAttempted(url) else { return }
-            fetched = await LinkPreviewLoader.shared.load(url)
+            let loaded = await LinkPreviewLoader.shared.load(url)
+            guard !Task.isCancelled else { return }
+            fetched = loaded
         }
     }
 }
