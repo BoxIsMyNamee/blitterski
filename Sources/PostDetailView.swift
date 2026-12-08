@@ -59,7 +59,7 @@ struct PostDetailView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         authorRow(post)
                         if !post.text.isEmpty {
-                            Text(linkified(post.text))
+                            RichText(text: post.text, network: post.network)
                                 .font(.title3)
                                 .fixedSize(horizontal: false, vertical: true)
                             PostTranslationView(post: post, showWhenForeignOnly: true)

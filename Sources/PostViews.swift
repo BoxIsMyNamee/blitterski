@@ -27,7 +27,7 @@ struct PostRow: View {
                 VStack(alignment: .leading, spacing: 4) {
                     header
                     if !post.text.isEmpty {
-                        Text(linkified(post.text))
+                        RichText(text: post.text, network: post.network)
                             .font(.body)
                             .fixedSize(horizontal: false, vertical: true)
                         PostTranslationView(post: post, showWhenForeignOnly: true)
@@ -311,14 +311,69 @@ func compact(_ n: Int) -> String {
     return "\(n)"
 }
 
-func linkified(_ s: String) -> AttributedString {
+func linkified(_ s: String, network: Network = .x) -> AttributedString {
     let ms = NSMutableAttributedString(string: s)
+    let fullRange = NSRange(location: 0, length: (s as NSString).length)
+    var linkedRanges: [NSRange] = []
+
     if let det = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
-        for m in det.matches(in: s, range: NSRange(location: 0, length: (s as NSString).length)) {
-            if let url = m.url { ms.addAttribute(.link, value: url, range: m.range) }
+        for m in det.matches(in: s, range: fullRange) {
+            if let url = m.url {
+                ms.addAttribute(.link, value: url, range: m.range)
+                linkedRanges.append(m.range)
+            }
+        }
+    }
+
+    // Detect @handles (both Twitter @user and Bluesky @user.bsky.social / custom domains),
+    // skipping email addresses and ranges already matched as URLs.
+    let pattern = #"(?<![A-Za-z0-9._%+-])@([A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?)"#
+    if let rx = try? NSRegularExpression(pattern: pattern) {
+        let ns = s as NSString
+        for m in rx.matches(in: s, range: fullRange) {
+            let overlapsURL = linkedRanges.contains { NSIntersectionRange($0, m.range).length > 0 }
+            if overlapsURL { continue }
+            let handle = ns.substring(with: m.range(at: 1))
+            guard !handle.isEmpty else { continue }
+            let targetNet: Network = handle.contains(".") ? .bluesky : network
+            let netSlug = targetNet == .bluesky ? "bsky" : "x"
+            if let encoded = handle.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+               let url = URL(string: "blitterski://profile/\(netSlug)/\(encoded)") {
+                ms.addAttribute(.link, value: url, range: m.range)
+            }
         }
     }
     return (try? AttributedString(ms)) ?? AttributedString(s)
+}
+
+/// Renders text with tappable URLs and `@handle` mentions that navigate directly to `ProfileView`.
+struct RichText: View {
+    let text: String
+    let network: Network
+    @Environment(\.openProfile) private var openProfile
+
+    var body: some View {
+        Text(linkified(text, network: network))
+            .environment(\.openURL, OpenURLAction { url in
+                if url.scheme == "blitterski", url.host == "profile" {
+                    let parts = url.pathComponents.filter { $0 != "/" }
+                    if parts.count >= 2 {
+                        let net: Network = parts[0] == "bsky" ? .bluesky : .x
+                        let handle = parts[1].removingPercentEncoding ?? parts[1]
+                        let prefix = net == .x ? "x" : "bsky"
+                        openProfile(UserProfile(
+                            id: "\(prefix):\(handle.lowercased())",
+                            network: net,
+                            handle: handle,
+                            name: "@\(handle)",
+                            avatarURL: nil
+                        ))
+                        return .handled
+                    }
+                }
+                return .systemAction
+            })
+    }
 }
 
 struct QuoteCard: View {

@@ -220,7 +220,7 @@ struct ProfileView: View {
                     .lineLimit(1)
 
                 if !p.bio.isEmpty {
-                    Text(linkified(p.bio))
+                    RichText(text: p.bio, network: p.network)
                         .font(.subheadline)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 4)
