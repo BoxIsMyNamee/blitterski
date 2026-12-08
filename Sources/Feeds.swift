@@ -258,10 +258,22 @@ final class FeedStore: ObservableObject {
         update(feed) { $0.loading = false }
     }
 
+    private static var hiddenPostIDs: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "feed.hiddenPostIDs") ?? [])
+
+    private static func hidePostID(_ id: String) {
+        hiddenPostIDs.insert(id)
+        if hiddenPostIDs.count > 500 {
+            let trimmed = Array(hiddenPostIDs.prefix(400))
+            hiddenPostIDs = Set(trimmed)
+        }
+        UserDefaults.standard.set(Array(hiddenPostIDs), forKey: "feed.hiddenPostIDs")
+    }
+
     /// Duplicate ids (a post reposted twice, overlapping pages) make SwiftUI lists misbehave.
+    /// Also filters out posts the user hid via "Show less like this".
     private static func unique(_ posts: [Post]) -> [Post] {
         var seen = Set<String>()
-        return posts.filter { seen.insert($0.id).inserted }
+        return posts.filter { !hiddenPostIDs.contains($0.id) && seen.insert($0.id).inserted }
     }
 
     /// Interleaves Twitter and Bluesky posts evenly across the batch without throwing away fetched posts
@@ -948,24 +960,35 @@ final class FeedStore: ObservableObject {
         }
     }
 
-    func sendBskyFeedback(_ post: Post, more: Bool) async {
-        guard post.network == .bluesky else { return }
+    func sendFeedFeedback(_ post: Post, more: Bool) async {
         if !more {
-            // Immediately remove the post from feed lists for snappy feedback.
+            // Persistently hide the post across refreshes and remove it from visible feeds immediately.
+            Self.hidePostID(post.id)
             for key in states.keys where key != "quoted" {
                 states[key]?.posts.removeAll { $0.id == post.id }
             }
         }
-        do {
-            try await bsky.sendInteraction(
-                postURI: post.id,
-                more: more,
-                feedContext: post.bskyFeedContext,
-                feedURI: post.bskyFeedURI
-            )
+        switch post.network {
+        case .bluesky:
+            do {
+                try await bsky.sendInteraction(
+                    postURI: post.id,
+                    more: more,
+                    feedContext: post.bskyFeedContext,
+                    feedURI: post.bskyFeedURI
+                )
+                toast = more ? "Got it — showing more like this" : "Got it — showing less like this"
+            } catch {
+                toast = more ? "Feedback sent" : "Hidden from feed"
+            }
+        case .x:
             toast = more ? "Got it — showing more like this" : "Got it — showing less like this"
-        } catch {
-            toast = more ? "Feedback sent" : "Hidden from feed"
+            if !more, let url = post.url {
+                // Best-effort: click X's "Not interested in this post" menu item if X offers it.
+                Task { [weak self] in
+                    try? await self?.xActions.run(.notInterested, statusURL: url)
+                }
+            }
         }
     }
 }

@@ -152,19 +152,17 @@ struct PostActions: View {
             Spacer(minLength: 8)
 
             Menu {
-                if post.network == .bluesky {
-                    Button {
-                        Task { await store.sendBskyFeedback(post, more: true) }
-                    } label: {
-                        Label("Show more like this", systemImage: "hand.thumbsup")
-                    }
-                    Button {
-                        Task { await store.sendBskyFeedback(post, more: false) }
-                    } label: {
-                        Label("Show less like this", systemImage: "hand.thumbsdown")
-                    }
-                    Divider()
+                Button {
+                    Task { await store.sendFeedFeedback(post, more: true) }
+                } label: {
+                    Label("Show more like this", systemImage: "hand.thumbsup")
                 }
+                Button {
+                    Task { await store.sendFeedFeedback(post, more: false) }
+                } label: {
+                    Label("Show less like this", systemImage: "hand.thumbsdown")
+                }
+                Divider()
                 if !post.text.isEmpty {
                     Button {
                         if Translator.shared.hasGeminiKey {

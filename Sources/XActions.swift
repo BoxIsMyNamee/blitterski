@@ -6,6 +6,7 @@ enum XAction {
     case repost(Bool)    // true = retweet, false = undo
     case reply(String)
     case post(String)
+    case notInterested
 }
 
 /// Performs write actions on X by driving x.com in a second hidden webview, using the
@@ -417,6 +418,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         case .repost(let on): op = on ? "retweet" : "unretweet"
         case .reply(let t): op = "reply"; text = t
         case .post(let t): op = "post"; text = t; target = URL(string: "https://x.com/compose/post")
+        case .notInterested: op = "notInterested"
         }
         guard let target else { throw XError.badResponse }
 
@@ -529,6 +531,19 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
       clickEl(b);
       if (!(await typeInto(text))) return 'editor-not-found';
       return await submit();
+    }
+    if (op === 'notInterested') {
+      const b = art.querySelector('[data-testid="caret"]');
+      if (!b) return 'caret-not-found';
+      clickEl(b);
+      const item = await waitFor(() => {
+        const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
+        return items.find(el => /not interested/i.test(el.textContent || ''));
+      }, 3000);
+      if (!item) return 'not-offered';
+      item.click();
+      await sleep(800);
+      return 'ok';
     }
     return 'unknown-op';
     """
