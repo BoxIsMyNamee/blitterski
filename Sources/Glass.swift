@@ -149,7 +149,7 @@ struct SwipeRow<Content: View>: View {
         content()
             .background(Color(.systemBackground))
             .offset(x: dx)
-            .background(alignment: .trailing) { reveal }
+            .background(alignment: .trailing) { if dx < 0 { reveal } }
             .background(SwipeCatcher(onChange: change, onEnd: end))
             .onDisappear { dx = 0; armed = false }
     }
