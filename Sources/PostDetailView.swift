@@ -73,35 +73,47 @@ struct PostDetailView: View {
 
                     composer(post)
                     if let error { Text(error).font(.footnote).foregroundStyle(.red) }
-
-                    Divider()
-                    if replies.loading && replies.posts.isEmpty {
-                        ProgressView().frame(maxWidth: .infinity).padding(.vertical, 12)
-                    } else if let e = replies.error, replies.posts.isEmpty {
-                        VStack(spacing: 8) {
-                            Text(e).font(.footnote).foregroundStyle(.red)
-                            Button("Try again") { Task { await store.loadThread(post) } }
-                                .buttonStyle(.bordered)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                    } else if replies.loadedOnce && replies.posts.isEmpty {
-                        Text("No replies yet.").font(.footnote).foregroundStyle(.secondary)
-                    }
                 }
                 .padding(14)
 
-                ForEach(replies.posts) { r in
-                    SwipeRow(liked: r.liked,
-                             onLike: { Task { await store.toggleLike(r) } }) {
-                        PostRow(post: r,
-                                onOpen: { openPost(PostRoute(postID: r.id, focusReply: false)) },
-                                onReply: { openPost(PostRoute(postID: r.id, focusReply: true)) })
-                            .padding(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
+                Divider()
+
+                if replies.loading && replies.posts.isEmpty {
+                    ReplySkeletonList()
+                        .transition(.opacity)
+                } else if let e = replies.error, replies.posts.isEmpty {
+                    VStack(spacing: 8) {
+                        Text(e).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
+                        Button("Try again") { Task { await store.loadThread(post) } }
+                            .buttonStyle(.bordered)
                     }
-                    Divider()
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 24)
+                    .padding(.horizontal, 16)
+                    .transition(.opacity)
+                } else if replies.loadedOnce && replies.posts.isEmpty {
+                    Text("No replies yet.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 28)
+                        .transition(.opacity)
+                } else {
+                    ForEach(replies.posts) { r in
+                        SwipeRow(liked: r.liked,
+                                 onLike: { Task { await store.toggleLike(r) } }) {
+                            PostRow(post: r,
+                                    onOpen: { openPost(PostRoute(postID: r.id, focusReply: false)) },
+                                    onReply: { openPost(PostRoute(postID: r.id, focusReply: true)) })
+                                .padding(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
+                        }
+                        Divider()
+                    }
+                    .transition(.opacity)
                 }
             }
+            .animation(.easeOut(duration: 0.22), value: replies.loading)
+            .animation(.easeOut(duration: 0.22), value: replies.posts.count)
         }
         .scrollDismissesKeyboard(.interactively)
         .refreshable { await store.loadThread(post) }
@@ -188,5 +200,56 @@ struct PostDetailView: View {
             }
             sending = false
         }
+    }
+}
+
+/// Subtle pulsing reply placeholders shown while replies load.
+private struct ReplySkeletonList: View {
+    @State private var pulse = false
+
+    private let rows: [(nameW: CGFloat, line1W: CGFloat, line2W: CGFloat?)] = [
+        (110, 0.92, 0.65),
+        (85, 0.78, nil),
+        (130, 0.88, 0.48),
+    ]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(alignment: .top, spacing: 10) {
+                    Circle()
+                        .fill(Color.secondary.opacity(0.18))
+                        .frame(width: 44, height: 44)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Capsule()
+                                .fill(Color.secondary.opacity(0.22))
+                                .frame(width: row.nameW, height: 12)
+                            Capsule()
+                                .fill(Color.secondary.opacity(0.14))
+                                .frame(width: 68, height: 11)
+                        }
+                        GeometryReader { geo in
+                            VStack(alignment: .leading, spacing: 7) {
+                                Capsule()
+                                    .fill(Color.secondary.opacity(0.16))
+                                    .frame(width: geo.size.width * row.line1W, height: 12)
+                                if let w2 = row.line2W {
+                                    Capsule()
+                                        .fill(Color.secondary.opacity(0.14))
+                                        .frame(width: geo.size.width * w2, height: 12)
+                                }
+                            }
+                        }
+                        .frame(height: row.line2W == nil ? 16 : 34)
+                    }
+                }
+                .padding(EdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 14))
+                Divider()
+            }
+        }
+        .opacity(pulse ? 0.45 : 0.95)
+        .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: pulse)
+        .onAppear { pulse = true }
     }
 }

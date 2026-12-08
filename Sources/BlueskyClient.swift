@@ -577,9 +577,11 @@ actor BlueskyClient {
         let uri = v.uri ?? ""
         let rkey = uri.split(separator: "/").last.map(String.init) ?? ""
         let imgs = (v.embeds ?? []).flatMap { imageURLs($0) }
+        let vids = (v.embeds ?? []).flatMap { videoList($0) }
         return QuotedPost(name: (a.displayName?.isEmpty == false) ? a.displayName! : a.handle,
                           handle: a.handle, avatar: a.avatar.flatMap(URL.init(string:)), text: t,
-                          id: uri, network: .bluesky, date: v.indexedAt.map(parseDate) ?? Date(), images: imgs,
+                          id: uri, network: .bluesky, date: v.indexedAt.map(parseDate) ?? Date(),
+                          images: imgs, videos: vids,
                           url: URL(string: "https://bsky.app/profile/\(a.handle)/post/\(rkey)"), cid: v.cid)
     }
 

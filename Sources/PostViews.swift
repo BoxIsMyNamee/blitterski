@@ -163,9 +163,12 @@ private struct ActionLabel: View {
     let color: Color
 
     var body: some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon).frame(width: 20)
-            Text(compact(count)).monospacedDigit()
+        HStack(spacing: 4) {
+            Image(systemName: icon).frame(width: 18)
+            Text(compact(count))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .foregroundStyle(active ? color : Color.secondary)
     }

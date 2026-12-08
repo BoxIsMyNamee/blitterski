@@ -606,12 +606,12 @@ final class FeedStore: ObservableObject {
 
     // MARK: Lookup
 
-    /// Current copy of a post, from whichever feed (or thread) holds it.
+    /// Current copy of a post, preferring full feed/thread copies over stripped quoted-post stubs.
     func post(id: String) -> Post? {
-        for s in states.values {
+        for (k, s) in states where k != "quoted" {
             if let p = s.posts.first(where: { $0.id == id }) { return p }
         }
-        return nil
+        return states["quoted"]?.posts.first(where: { $0.id == id })
     }
 
     func parents(for post: Post) -> [Post] { states["parents:\(post.id)"]?.posts ?? [] }

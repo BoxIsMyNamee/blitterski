@@ -263,7 +263,9 @@ enum XTimelineParser {
             if let inner = q["tweet"] as? [String: Any] { q = inner }
             if let qp = post(from: q) {
                 quote = QuotedPost(name: qp.authorName, handle: qp.authorHandle, avatar: qp.avatarURL, text: qp.text,
-                                   id: qp.id, network: .x, date: qp.createdAt, images: qp.images, url: qp.url)
+                                   id: qp.id, network: .x, date: qp.createdAt, images: qp.images, videos: qp.videos,
+                                   replyCount: qp.replyCount, repostCount: qp.repostCount, likeCount: qp.likeCount,
+                                   url: qp.url)
                 quoteID = qp.id
             }
         }

@@ -43,13 +43,18 @@ struct QuotedPost: Hashable, Codable {
     var network: Network = .x
     var date: Date = Date()
     var images: [URL] = []
+    var videos: [PostVideo] = []
+    var replyCount: Int = 0
+    var repostCount: Int = 0
+    var likeCount: Int = 0
     var url: URL? = nil
     var cid: String? = nil
 
     /// A full post so the quoted one can be opened, liked and replied to like any other.
     var asPost: Post {
         Post(id: id, network: network, authorHandle: handle, authorName: name, avatarURL: avatar,
-             text: text, createdAt: date, images: images, url: url, cid: cid, rootURI: id, rootCID: cid)
+             text: text, createdAt: date, replyCount: replyCount, repostCount: repostCount, likeCount: likeCount,
+             images: images, videos: videos, url: url, cid: cid, rootURI: id, rootCID: cid)
     }
 }
 
