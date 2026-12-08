@@ -762,7 +762,7 @@ final class FeedStore: ObservableObject {
             if post.network == .bluesky {
                 let res = try await bsky.threadWithParents(uri: post.id)
                 if let focal = res.focal {
-                    mutate(id: post.id) { p in
+                    mutate(post.id) { p in
                         p.replyCount = focal.replyCount
                         p.repostCount = focal.repostCount
                         p.likeCount = focal.likeCount

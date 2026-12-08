@@ -215,9 +215,16 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 }
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                    guard let self, self.profileToken == token else { return }
-                    if allowProfileOnly, let prof = self.capturedProfile {
-                        self.finishProfile((prof, []))
+                    guard let self, self.profileToken == token, self.profileCont != nil else { return }
+                    if allowProfileOnly {
+                        let domPosts = await self.scrapeProfileTweetsFromDOM(fallbackProfile: self.capturedProfile)
+                        if let prof = self.capturedProfile {
+                            self.finishProfile((prof, domPosts))
+                        } else if !domPosts.isEmpty {
+                            self.finishProfile((nil, domPosts))
+                        } else {
+                            self.finishProfile(nil)
+                        }
                     } else {
                         self.finishProfile(nil)
                     }
@@ -228,6 +235,73 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 guard let self, self.profileToken == token else { return }
                 self.finishProfile(nil)
             }
+        }
+    }
+
+    /// Fallback: if X didn't fire a GraphQL `UserTweets` call (or used a different endpoint name),
+    /// extract the already-rendered `<article data-testid="tweet">` posts from the profile DOM.
+    private func scrapeProfileTweetsFromDOM(fallbackProfile: UserProfile?) async -> [Post] {
+        let js = """
+        (function(){
+          const out = [];
+          const seen = new Set();
+          const arts = document.querySelectorAll('article[data-testid="tweet"]');
+          for (const a of arts) {
+            try {
+              const link = a.querySelector('a[href*="/status/"] time')?.closest('a');
+              const href = link?.getAttribute('href') || '';
+              const m = href.match(/^\\/([^/]+)\\/status\\/(\\d+)/);
+              if (!m) continue;
+              const handle = m[1], id = m[2];
+              if (seen.has(id)) continue;
+              seen.add(id);
+              const nameEl = a.querySelector('[data-testid="User-Name"] span');
+              const name = (nameEl?.textContent || handle).trim();
+              const textEl = a.querySelector('[data-testid="tweetText"]');
+              const text = (textEl?.innerText || '').trim();
+              const dt = a.querySelector('time')?.getAttribute('datetime') || '';
+              const av = a.querySelector('[data-testid="Tweet-User-Avatar"] img')?.src || '';
+              const imgs = Array.from(a.querySelectorAll('[data-testid="tweetPhoto"] img'))
+                .map(i => i.src).filter(Boolean);
+              const social = a.querySelector('[data-testid="socialContext"]')?.innerText || '';
+              out.push({ id, handle, name, text, dt, av, imgs, social });
+            } catch (e) {}
+          }
+          return JSON.stringify(out);
+        })();
+        """
+        guard let raw = (try? await webView.evaluateJavaScript(js)) as? String,
+              let data = raw.data(using: .utf8),
+              let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else {
+            return []
+        }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoBasic = ISO8601DateFormatter()
+        return arr.compactMap { item in
+            guard let id = item["id"] as? String,
+                  let handle = item["handle"] as? String else { return nil }
+            let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? handle
+            let text = (item["text"] as? String) ?? ""
+            let dtStr = (item["dt"] as? String) ?? ""
+            let date = iso.date(from: dtStr) ?? isoBasic.date(from: dtStr) ?? Date()
+            let avStr = (item["av"] as? String)?.replacingOccurrences(of: "_normal.", with: "_bigger.")
+            let avURL = avStr.flatMap { $0.isEmpty ? nil : URL(string: $0) } ?? fallbackProfile?.avatarURL
+            let imgs = ((item["imgs"] as? [String]) ?? []).compactMap(URL.init(string:))
+            let social = (item["social"] as? String) ?? ""
+            let repostedBy = social.lowercased().contains("repost") ? social.replacingOccurrences(of: " reposted", with: "", options: .caseInsensitive) : nil
+            return Post(
+                id: id,
+                network: .x,
+                authorHandle: handle,
+                authorName: name,
+                avatarURL: avURL,
+                text: text,
+                createdAt: date,
+                images: imgs,
+                repostedBy: repostedBy,
+                url: URL(string: "https://x.com/\(handle)/status/\(id)")
+            )
         }
     }
 

@@ -58,7 +58,7 @@ final class ImageLoader {
             let full = s.replacingOccurrences(of: "/img/feed_thumbnail/", with: "/img/feed_fullsize/")
             if let u = URL(string: full) { return u }
         }
-        guard url.host == "pbs.twimg.com", url.query == nil,
+        guard url.host == "pbs.twimg.com", url.path.hasPrefix("/media/"), url.query == nil,
               var c = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
         c.queryItems = [URLQueryItem(name: "name", value: "large")]
         return c.url ?? url
@@ -191,10 +191,18 @@ struct ZoomableImage: UIViewRepresentable {
     var onDragEnd: (CGFloat, CGFloat) -> Void = { _, _ in }
     var onSave: () -> Void = {}
 
+    final class ZoomScrollView: UIScrollView {
+        var onLayout: (() -> Void)?
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            onLayout?()
+        }
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> UIScrollView {
-        let sv = UIScrollView()
+    func makeUIView(context: Context) -> ZoomScrollView {
+        let sv = ZoomScrollView()
         sv.delegate = context.coordinator
         context.coordinator.parent = self
         sv.minimumZoomScale = 1
@@ -208,6 +216,7 @@ struct ZoomableImage: UIViewRepresentable {
         sv.addSubview(iv)
         context.coordinator.imageView = iv
         context.coordinator.scroll = sv
+        sv.onLayout = { [weak coord = context.coordinator] in coord?.layout() }
         let dbl = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTap(_:)))
         dbl.numberOfTapsRequired = 2
         sv.addGestureRecognizer(dbl)
@@ -223,12 +232,15 @@ struct ZoomableImage: UIViewRepresentable {
         iv.image = thumb
         let full = ImageLoader.fullSize(url)
         Task { @MainActor in
-            if let img = await ImageLoader.shared.load(full) { iv.image = img; context.coordinator.layout() }
+            if let img = await ImageLoader.shared.load(full) ?? (full != url ? await ImageLoader.shared.load(url) : nil) {
+                iv.image = img
+                context.coordinator.layout()
+            }
         }
         return sv
     }
 
-    func updateUIView(_ sv: UIScrollView, context: Context) { context.coordinator.parent = self; context.coordinator.layout() }
+    func updateUIView(_ sv: ZoomScrollView, context: Context) { context.coordinator.parent = self; context.coordinator.layout() }
 
     final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate, UIContextMenuInteractionDelegate {
         var parent: ZoomableImage?
@@ -238,9 +250,11 @@ struct ZoomableImage: UIViewRepresentable {
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
 
         func layout() {
-            guard let sv = scroll, let iv = imageView, sv.bounds.width > 0, sv.zoomScale == 1 else { return }
-            iv.frame = sv.bounds
-            sv.contentSize = sv.bounds.size
+            guard let sv = scroll, let iv = imageView, sv.bounds.width > 0, sv.bounds.height > 0, sv.zoomScale == 1 else { return }
+            if iv.frame != sv.bounds {
+                iv.frame = sv.bounds
+                sv.contentSize = sv.bounds.size
+            }
         }
 
         func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
