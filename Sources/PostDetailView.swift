@@ -10,6 +10,7 @@ struct PostDetailView: View {
     @State private var sending = false
     @State private var error: String?
     @State private var isVisible = true
+    @State private var didAutoFocus = false
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -31,7 +32,7 @@ struct PostDetailView: View {
         let parents = store.parents(for: post)
         let replies = store.replies(for: post)
         return ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 if !parents.isEmpty {
                     ForEach(parents) { p in
                         SwipeRow(liked: p.liked,
@@ -136,7 +137,8 @@ struct PostDetailView: View {
             await ImageLoader.shared.prefetch(urls)
         }
         .onAppear {
-            if route.focusReply {
+            if route.focusReply && !didAutoFocus {
+                didAutoFocus = true
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { focused = true }
             }
         }

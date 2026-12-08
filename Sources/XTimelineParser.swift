@@ -354,10 +354,7 @@ enum XTimelineParser {
         }
         text = decodeEntities(text).trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "EEE MMM dd HH:mm:ss Z yyyy"
-        let date = (legacy["created_at"] as? String).flatMap(f.date(from:)) ?? Date()
+        let date = (legacy["created_at"] as? String).flatMap(parseTwitterDate) ?? Date()
 
         let replyTo = legacy["in_reply_to_status_id_str"] as? String
         let isReply = (replyTo?.isEmpty == false)
@@ -413,6 +410,20 @@ enum XTimelineParser {
             .replacingOccurrences(of: "&#39;", with: "'")
             .replacingOccurrences(of: "&apos;", with: "'")
             .replacingOccurrences(of: "&amp;", with: "&")
+    }
+
+    private static let twitterDateLock = NSLock()
+    private static let twitterDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "EEE MMM dd HH:mm:ss Z yyyy"
+        return f
+    }()
+
+    private static func parseTwitterDate(_ s: String) -> Date? {
+        twitterDateLock.lock()
+        defer { twitterDateLock.unlock() }
+        return twitterDateFormatter.date(from: s)
     }
 
     private static func dig(_ obj: Any, _ path: [String]) -> Any? {

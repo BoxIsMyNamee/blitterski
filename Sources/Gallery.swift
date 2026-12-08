@@ -6,11 +6,22 @@ final class ImageLoader {
     static let shared = ImageLoader()
     private let cache: NSCache<NSURL, UIImage> = {
         let c = NSCache<NSURL, UIImage>()
-        c.totalCostLimit = 300 * 1024 * 1024
+        c.totalCostLimit = 120 * 1024 * 1024
+        c.countLimit = 400
         return c
     }()
     private let lock = NSLock()
     private var inflight: [URL: Task<UIImage?, Never>] = [:]
+
+    private init() {
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.cache.removeAllObjects()
+        }
+    }
 
     func cached(_ url: URL) -> UIImage? { cache.object(forKey: url as NSURL) }
 
@@ -22,9 +33,17 @@ final class ImageLoader {
         if let t = inflight[url] {
             task = t
         } else {
-            task = Task.detached(priority: .userInitiated) { [cache] in
-                guard let (data, _) = try? await URLSession.shared.data(from: url),
-                      let raw = UIImage(data: data) else { return nil }
+            task = Task.detached(priority: .userInitiated) { [weak self, cache] in
+                defer {
+                    if let self {
+                        self.lock.lock()
+                        self.inflight[url] = nil
+                        self.lock.unlock()
+                    }
+                }
+                guard let (data, resp) = try? await URLSession.shared.data(from: url) else { return nil }
+                if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) { return nil }
+                guard let raw = UIImage(data: data) else { return nil }
                 let img = await raw.byPreparingForDisplay() ?? raw
                 let cost = Int(img.size.width * img.scale * img.size.height * img.scale * 4)
                 cache.setObject(img, forKey: url as NSURL, cost: cost)
@@ -33,9 +52,7 @@ final class ImageLoader {
             inflight[url] = task
         }
         lock.unlock()
-        let result = await task.value
-        lock.lock(); inflight[url] = nil; lock.unlock()
-        return result
+        return await task.value
     }
 
     /// Fetch a batch ahead of time, a few at a time.
@@ -90,6 +107,7 @@ struct CachedImage: View {
             if image !== cached { image = cached }
             if image == nil {
                 let img = await ImageLoader.shared.load(url)
+                guard !Task.isCancelled else { return }
                 withAnimation(.easeIn(duration: 0.15)) { image = img }
             }
         }
@@ -105,19 +123,25 @@ struct GalleryView: View {
     @State private var note: String?
     @Environment(\.dismiss) private var dismiss
 
+    private var dismissProgress: Double {
+        min(Double(abs(dragY)) / 320.0, 1.0)
+    }
+
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            Color.black.opacity(max(0.15, 1 - Double(abs(dragY)) / 350)).ignoresSafeArea()
+            Color.black
+                .opacity(max(0.0, 0.92 * (1.0 - dismissProgress)))
+                .ignoresSafeArea()
             TabView(selection: $index) {
                 ForEach(Array(urls.enumerated()), id: \.offset) { i, u in
                     ZoomableImage(
                         url: u,
                         onDrag: { dragY = $0 },
                         onDragEnd: { dy, vy in
-                            if abs(dy) > 110 || abs(vy) > 900 {
+                            if abs(dy) > 85 || abs(vy) > 550 {
                                 dismiss()
                             } else {
-                                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { dragY = 0 }
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) { dragY = 0 }
                             }
                         },
                         onSave: { Task { await save() } })
@@ -126,6 +150,7 @@ struct GalleryView: View {
             }
             .tabViewStyle(.page(indexDisplayMode: urls.count > 1 ? .automatic : .never))
             .ignoresSafeArea()
+            .scaleEffect(1.0 - CGFloat(dismissProgress) * 0.12)
             .offset(y: dragY)
 
             HStack(spacing: 10) {
@@ -133,13 +158,13 @@ struct GalleryView: View {
                     Image(systemName: "square.and.arrow.down")
                         .font(.headline).foregroundStyle(.white)
                         .frame(width: 40, height: 40)
-                        .background(Color.black.opacity(0.5), in: Circle())
+                        .background(Color.black.opacity(0.55), in: Circle())
                 }
                 Button { dismiss() } label: {
                     Image(systemName: "xmark")
                         .font(.headline).foregroundStyle(.white)
                         .frame(width: 40, height: 40)
-                        .background(Color.black.opacity(0.5), in: Circle())
+                        .background(Color.black.opacity(0.55), in: Circle())
                 }
             }
             .padding(16)
@@ -154,32 +179,57 @@ struct GalleryView: View {
                     .transition(.opacity)
             }
         }
+        .modifier(ClearFullScreenBackground())
     }
 
     private func save() async {
+        guard urls.indices.contains(index) else { return }
         let u = urls[index]
         let img = await ImageLoader.shared.load(ImageLoader.fullSize(u)) ?? ImageLoader.shared.cached(u)
         guard let img else { flash("Couldn't load the image"); return }
         let saver = PhotoSaver { ok in flash(ok ? "Saved to Photos" : "Couldn't save (allow Photos access)") }
-        PhotoSaver.keep = saver
+        PhotoSaver.retain(saver)
         UIImageWriteToSavedPhotosAlbum(img, saver, #selector(PhotoSaver.done(_:error:context:)), nil)
     }
 
     private func flash(_ s: String) {
         withAnimation { note = s }
-        Task { try? await Task.sleep(nanoseconds: 2_000_000_000); withAnimation { note = nil } }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if note == s { withAnimation { note = nil } }
+        }
     }
 }
 
 final class PhotoSaver: NSObject {
-    static var keep: PhotoSaver?
+    private static let lock = NSLock()
+    private static var active: Set<PhotoSaver> = []
+
+    static func retain(_ saver: PhotoSaver) {
+        lock.lock()
+        active.insert(saver)
+        lock.unlock()
+    }
+
+    private static func release(_ saver: PhotoSaver) {
+        lock.lock()
+        active.remove(saver)
+        lock.unlock()
+    }
+
     let result: (Bool) -> Void
     init(_ r: @escaping (Bool) -> Void) { result = r }
     @objc func videoDone(_ path: String, error: NSError?, context: UnsafeRawPointer?) {
-        DispatchQueue.main.async { self.result(error == nil); PhotoSaver.keep = nil }
+        DispatchQueue.main.async {
+            self.result(error == nil)
+            PhotoSaver.release(self)
+        }
     }
     @objc func done(_ image: UIImage, error: NSError?, context: UnsafeRawPointer?) {
-        DispatchQueue.main.async { self.result(error == nil); PhotoSaver.keep = nil }
+        DispatchQueue.main.async {
+            self.result(error == nil)
+            PhotoSaver.release(self)
+        }
     }
 }
 
@@ -204,6 +254,7 @@ struct ZoomableImage: UIViewRepresentable {
     func makeUIView(context: Context) -> ZoomScrollView {
         let sv = ZoomScrollView()
         sv.delegate = context.coordinator
+        sv.backgroundColor = .clear
         context.coordinator.parent = self
         sv.minimumZoomScale = 1
         sv.maximumZoomScale = 5
@@ -211,6 +262,7 @@ struct ZoomableImage: UIViewRepresentable {
         sv.showsVerticalScrollIndicator = false
         sv.bouncesZoom = true
         let iv = UIImageView()
+        iv.backgroundColor = .clear
         iv.contentMode = .scaleAspectFit
         iv.isUserInteractionEnabled = true
         sv.addSubview(iv)
@@ -231,25 +283,33 @@ struct ZoomableImage: UIViewRepresentable {
         let thumb = ImageLoader.shared.cached(url)
         iv.image = thumb
         let full = ImageLoader.fullSize(url)
-        Task { @MainActor in
+        let targetURL = url
+        context.coordinator.loadTask = Task { @MainActor [weak iv, weak coord = context.coordinator] in
             var img = await ImageLoader.shared.load(full)
-            if img == nil, full != url {
-                img = await ImageLoader.shared.load(url)
+            if img == nil, full != targetURL, !Task.isCancelled {
+                img = await ImageLoader.shared.load(targetURL)
             }
-            if let img {
-                iv.image = img
-                context.coordinator.layout()
-            }
+            guard !Task.isCancelled, let img, let iv else { return }
+            iv.image = img
+            coord?.layout()
         }
         return sv
     }
 
     func updateUIView(_ sv: ZoomScrollView, context: Context) { context.coordinator.parent = self; context.coordinator.layout() }
 
+    static func dismantleUIView(_ sv: ZoomScrollView, coordinator: Coordinator) {
+        coordinator.loadTask?.cancel()
+        coordinator.loadTask = nil
+    }
+
     final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate, UIContextMenuInteractionDelegate {
         var parent: ZoomableImage?
         weak var imageView: UIImageView?
         weak var scroll: UIScrollView?
+        var loadTask: Task<Void, Never>?
+
+        deinit { loadTask?.cancel() }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
 
@@ -264,7 +324,7 @@ struct ZoomableImage: UIViewRepresentable {
         func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
             guard let pan = g as? UIPanGestureRecognizer, let sv = scroll else { return true }
             let v = pan.velocity(in: sv)
-            return sv.zoomScale <= 1.01 && abs(v.y) > abs(v.x) * 1.2
+            return sv.zoomScale <= 1.01 && abs(v.y) > abs(v.x) * 1.1
         }
 
         func contextMenuInteraction(_ i: UIContextMenuInteraction, configurationForMenuAtLocation l: CGPoint) -> UIContextMenuConfiguration? {

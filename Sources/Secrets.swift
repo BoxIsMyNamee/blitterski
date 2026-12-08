@@ -16,7 +16,9 @@ enum Secrets {
         var add = base(key)
         add[kSecValueData as String] = data
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        if SecItemAdd(add as CFDictionary, nil) != errSecSuccess {
+        if SecItemAdd(add as CFDictionary, nil) == errSecSuccess {
+            UserDefaults.standard.removeObject(forKey: "secret.\(key)")
+        } else {
             UserDefaults.standard.set(data, forKey: "secret.\(key)")
         }
     }

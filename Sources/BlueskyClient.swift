@@ -641,17 +641,41 @@ actor BlueskyClient {
         throw BskyError.badResponse
     }
 
+    private var refreshTask: Task<Void, Error>?
+
     private func refresh() async throws {
-        guard let s = session else { throw BskyError.notLoggedIn }
-        var req = URLRequest(url: URL(string: base + "com.atproto.server.refreshSession")!)
-        req.httpMethod = "POST"
-        req.setValue("Bearer \(s.refreshJwt)", forHTTPHeaderField: "Authorization")
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard code == 200, let fresh = try? JSONDecoder().decode(BskySession.self, from: data) else {
-            logout()
-            throw BskyError.notLoggedIn
+        if let existing = refreshTask {
+            try await existing.value
+            return
         }
+        guard let s = session else { throw BskyError.notLoggedIn }
+        let baseURL = base
+        let task = Task<BskySession, Error> {
+            var req = URLRequest(url: URL(string: baseURL + "com.atproto.server.refreshSession")!)
+            req.httpMethod = "POST"
+            req.setValue("Bearer \(s.refreshJwt)", forHTTPHeaderField: "Authorization")
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200, let fresh = try? JSONDecoder().decode(BskySession.self, from: data) else {
+                throw BskyError.notLoggedIn
+            }
+            return fresh
+        }
+        let wrapped = Task<Void, Error> {
+            let fresh = try await task.value
+            self.setRefreshedSession(fresh)
+        }
+        refreshTask = wrapped
+        defer { refreshTask = nil }
+        do {
+            try await wrapped.value
+        } catch {
+            logout()
+            throw error
+        }
+    }
+
+    private func setRefreshedSession(_ fresh: BskySession) {
         session = fresh
         Secrets.save(fresh, key: BlueskyClient.key)
     }
@@ -779,16 +803,28 @@ actor BlueskyClient {
         return out
     }
 
-    private static func parseDate(_ s: String) -> Date {
-        let a = ISO8601DateFormatter()
-        a.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = a.date(from: s) { return d }
-        return ISO8601DateFormatter().date(from: s) ?? Date()
+    private static let isoLock = NSLock()
+    private static let isoFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let isoBasic: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    static func parseDate(_ s: String) -> Date {
+        isoLock.lock()
+        defer { isoLock.unlock() }
+        if let d = isoFractional.date(from: s) { return d }
+        return isoBasic.date(from: s) ?? Date()
     }
 
     private static func now() -> String {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.string(from: Date())
+        isoLock.lock()
+        defer { isoLock.unlock() }
+        return isoFractional.string(from: Date())
     }
 }

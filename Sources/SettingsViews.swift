@@ -90,8 +90,8 @@ struct SettingsView: View {
 
 struct BookmarksView: View {
     @EnvironmentObject var store: FeedStore
-    @State private var selected: PostRoute?
-    @State private var showDetail = false
+    @Environment(\.openPost) private var openPost
+    @State private var isVisible = true
 
     var body: some View {
         ScrollView {
@@ -112,21 +112,19 @@ struct BookmarksView: View {
                     SwipeRow(liked: p.liked,
                              onLike: { Task { await store.toggleLike(p) } }) {
                         PostRow(post: p,
-                                onOpen: { selected = PostRoute(postID: p.id, focusReply: false); showDetail = true },
-                                onReply: { selected = PostRoute(postID: p.id, focusReply: true); showDetail = true })
+                                onOpen: { openPost(PostRoute(postID: p.id, focusReply: false)) },
+                                onReply: { openPost(PostRoute(postID: p.id, focusReply: true)) })
                             .padding(EdgeInsets(top: 12, leading: 14, bottom: 10, trailing: 14))
                     }
                     Divider()
                 }
             }
         }
+        .environment(\.mediaActive, isVisible)
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
         .navigationTitle("Bookmarks")
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(isPresented: $showDetail) {
-            if let route = selected {
-                PostDetailView(route: route).toolbar(.hidden, for: .tabBar)
-            }
-        }
     }
 }
 

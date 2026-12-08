@@ -73,6 +73,7 @@ struct XLoginView: UIViewRepresentable {
     final class Coordinator {
         let onLogin: (XCredentials) -> Void
         private var timer: Timer?
+        private var didLogin = false
         init(onLogin: @escaping (XCredentials) -> Void) { self.onLogin = onLogin }
         deinit { timer?.invalidate() }
 
@@ -88,8 +89,12 @@ struct XLoginView: UIViewRepresentable {
                     let xs = cookies.filter { $0.domain.hasSuffix("x.com") || $0.domain.hasSuffix("twitter.com") }
                     guard let auth = xs.first(where: { $0.name == "auth_token" })?.value,
                           let ct0 = xs.first(where: { $0.name == "ct0" })?.value else { return }
-                    t.invalidate()
-                    DispatchQueue.main.async { self.onLogin(XCredentials(authToken: auth, ct0: ct0)) }
+                    DispatchQueue.main.async {
+                        guard !self.didLogin else { return }
+                        self.didLogin = true
+                        self.stop()
+                        self.onLogin(XCredentials(authToken: auth, ct0: ct0))
+                    }
                 }
             }
         }

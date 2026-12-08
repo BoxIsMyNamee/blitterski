@@ -168,8 +168,10 @@ final class XWebSource: NSObject, WKScriptMessageHandler {
             guard let cont = pending, let data = body.data(using: .utf8) else { return }
             pending = nil
             currentOp = op
-            do { cont.resume(returning: try XTimelineParser.parse(data)) }
-            catch { cont.resume(throwing: error) }
+            Task.detached(priority: .userInitiated) {
+                do { cont.resume(returning: try XTimelineParser.parse(data)) }
+                catch { cont.resume(throwing: error) }
+            }
         } else if !triedTab, pending != nil {
             // The page opened on the other tab ("For you" vs "Following"). Click ours.
             triedTab = true

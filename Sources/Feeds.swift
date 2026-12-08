@@ -186,6 +186,7 @@ final class FeedStore: ObservableObject {
                     $0.retryAfter = .distantPast
                     $0.loadedOnce = true
                     $0.lastRefresh = Date()
+                    $0.loading = false
                 }
                 Self.writeCache(feed, posts)
                 registerQuotes(posts)
@@ -194,19 +195,26 @@ final class FeedStore: ObservableObject {
                 attempt += 1
                 // X occasionally needs a second go (page was still loading, response missed).
                 if attempt < 2, case XError.timeout = error { continue }
-                update(feed) { $0.error = error.localizedDescription; $0.loadedOnce = true }
+                update(feed) { $0.error = error.localizedDescription; $0.loadedOnce = true; $0.loading = false }
                 break
             }
         }
-        update(feed) { $0.loading = false }
     }
 
     /// Quoted posts become real, openable posts (kept in their own hidden list so likes and replies work on them).
     private func registerQuotes(_ posts: [Post]) {
         var st = states["quoted"] ?? State()
         var known = Set(st.posts.map(\.id))
+        var added = false
         for p in posts {
-            if let q = p.quote, !q.id.isEmpty, known.insert(q.id).inserted { st.posts.append(q.asPost) }
+            if let q = p.quote, !q.id.isEmpty, known.insert(q.id).inserted {
+                st.posts.append(q.asPost)
+                added = true
+            }
+        }
+        guard added else { return }
+        if st.posts.count > 250 {
+            st.posts = Array(st.posts.suffix(250))
         }
         states["quoted"] = st
     }
@@ -233,8 +241,12 @@ final class FeedStore: ObservableObject {
     }
 
     private static func writeCache(_ feed: FeedDef, _ posts: [Post]) {
-        guard let u = cacheURL(feed), let d = try? JSONEncoder().encode(Array(posts.prefix(60))) else { return }
-        try? d.write(to: u, options: .atomic)
+        guard let u = cacheURL(feed) else { return }
+        let snapshot = Array(posts.prefix(60))
+        Task.detached(priority: .utility) {
+            guard let d = try? JSONEncoder().encode(snapshot) else { return }
+            try? d.write(to: u, options: .atomic)
+        }
     }
 
     func loadMore(_ feed: FeedDef) async {
@@ -249,13 +261,13 @@ final class FeedStore: ObservableObject {
                 st.posts = Self.order(Self.unique(st.posts + fresh), feed)
                 st.bskyCursor = r.cursor
                 if fresh.isEmpty && r.cursor == nil { st.canLoadMore = false }
+                st.loading = false
             }
             registerQuotes(r.posts)
         } catch {
             // Transient failure (e.g. X timeout): try again later instead of giving up for good.
-            update(feed) { $0.retryAfter = Date().addingTimeInterval(8) }
+            update(feed) { $0.retryAfter = Date().addingTimeInterval(8); $0.loading = false }
         }
-        update(feed) { $0.loading = false }
     }
 
     private static var hiddenPostIDs: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "feed.hiddenPostIDs") ?? [])
@@ -319,6 +331,37 @@ final class FeedStore: ObservableObject {
             if more, let c = cursor, let d = c.data(using: .utf8),
                let m = try? JSONDecoder().decode([String: String].self, from: d) { old = m }
 
+            // Fetch Bluesky sources concurrently with Twitter sources so Combined loads faster.
+            let bskyClient = bsky
+            let hasBsky = bskyHandle != nil
+            let oldCursors = old
+            let bskyTask = Task<([Post], [String: String], [Error]), Never> {
+                guard hasBsky, !bsrc.isEmpty else { return ([], [:], []) }
+                var posts: [Post] = []
+                var cursors: [String: String] = [:]
+                var errs: [Error] = []
+                await withTaskGroup(of: (String, [Post], String?, Error?).self) { group in
+                    for f in bsrc {
+                        group.addTask {
+                            do {
+                                let r = f.kind == .bskyTimeline
+                                    ? try await bskyClient.timeline(cursor: more ? oldCursors[f.id] : nil)
+                                    : try await bskyClient.feed(uri: f.generatorURI ?? "", cursor: more ? oldCursors[f.id] : nil)
+                                return (f.id, r.posts, r.cursor, nil)
+                            } catch {
+                                return (f.id, [], nil, error)
+                            }
+                        }
+                    }
+                    for await (fid, p, c, e) in group {
+                        posts += p
+                        if let c { cursors[fid] = c }
+                        if let e { errs.append(e) }
+                    }
+                }
+                return (posts, cursors, errs)
+            }
+
             var errors: [Error] = []
             var xlists: [[Post]] = []
             for op in xOps {
@@ -326,21 +369,9 @@ final class FeedStore: ObservableObject {
                 xlists.append(p)
                 if let e { errors.append(e) }
             }
-            var blist: [Post] = []
-            var newCursors: [String: String] = [:]
-            if bskyHandle != nil {
-                for f in bsrc {
-                    do {
-                        let r = f.kind == .bskyTimeline
-                            ? try await bsky.timeline(cursor: more ? old[f.id] : nil)
-                            : try await bsky.feed(uri: f.generatorURI ?? "", cursor: more ? old[f.id] : nil)
-                        blist += r.posts
-                        if let c = r.cursor { newCursors[f.id] = c }
-                    } catch {
-                        errors.append(error)
-                    }
-                }
-            }
+            let (blist, newCursors, bErrors) = await bskyTask.value
+            errors += bErrors
+
             // Several Twitter sources take turns; Bluesky is shuffled so refresh feels fresh.
             // Keep Combined focused on original posts (and reposts of them) by dropping replies.
             var xs: [Post] = []
@@ -359,12 +390,6 @@ final class FeedStore: ObservableObject {
         guard xConnected else { return ([], nil) }
         do { return (try await x.fetch(op, loadMore: more), nil) }
         catch { return ([], error) }
-    }
-
-    private func fetchOptionalBsky(cursor: String?) async -> ((posts: [Post], cursor: String?), Error?) {
-        guard bskyHandle != nil else { return (([], nil), nil) }
-        do { return (try await bsky.timeline(cursor: cursor), nil) }
-        catch { return (([], cursor), error) }
     }
 
     // MARK: Search (Twitter + Bluesky) and Profiles
@@ -446,7 +471,7 @@ final class FeedStore: ObservableObject {
             try? await Task.sleep(nanoseconds: 220_000_000)
             guard let self, !Task.isCancelled else { return }
             guard let remote = try? await self.bsky.searchActorsTypeahead(query: q), !Task.isCancelled else { return }
-            for u in remote { self.profiles[u.id] = u }
+            for u in remote { self.profiles[Self.profileKey(for: u)] = u }
             let merged = Self.rankUsers(Self.uniqueUsers(remote + rankedLocal), query: q)
             self.searchSuggestions = Array(merged.prefix(8))
         }
@@ -515,7 +540,7 @@ final class FeedStore: ObservableObject {
 
             let combinedUsers = Self.rankUsers(Self.uniqueUsers(xUsers + bUsers), query: query)
             searchUsers = combinedUsers
-            for u in combinedUsers { profiles[u.id] = u }
+            for u in combinedUsers { profiles[Self.profileKey(for: u)] = u }
         }
 
         // Start Twitter search in the background so Bluesky results can appear immediately.
@@ -536,8 +561,10 @@ final class FeedStore: ObservableObject {
                 case .top:
                     async let p = bsky.search(query: query, sort: "top")
                     async let u = bsky.searchActors(query: query)
-                    bPosts = (try? await p) ?? []
-                    bUsers = (try? await u) ?? []
+                    var firstErr: Error?
+                    do { bPosts = try await p } catch { firstErr = error }
+                    do { bUsers = try await u } catch { if firstErr == nil { firstErr = error } }
+                    if bPosts.isEmpty && bUsers.isEmpty, let firstErr { throw firstErr }
                 case .latest:
                     bPosts = try await bsky.search(query: query, sort: "latest")
                 case .people:
@@ -602,16 +629,23 @@ final class FeedStore: ObservableObject {
         }.map(\.element)
     }
 
+    /// Normalizes profile keys by network + lowercase handle so profiles opened from Search (DID/rest_id),
+    /// Posts, Notifications, or `@handle` mentions always share the same cache and state.
+    private static func profileKey(for profile: UserProfile) -> String {
+        "\(profile.network.rawValue):\(profile.handle.lowercased())"
+    }
+
     func profileState(for profile: UserProfile) -> State {
-        states["profile:\(profile.id)"] ?? State()
+        states["profile:\(Self.profileKey(for: profile))"] ?? State()
     }
 
     func resolvedProfile(_ profile: UserProfile) -> UserProfile {
-        profiles[profile.id] ?? profile
+        profiles[Self.profileKey(for: profile)] ?? profile
     }
 
     func loadProfile(_ profile: UserProfile) async {
-        let key = "profile:\(profile.id)"
+        let pKey = Self.profileKey(for: profile)
+        let key = "profile:\(pKey)"
         var st = states[key] ?? State()
         st.loading = true
         st.error = nil
@@ -622,7 +656,8 @@ final class FeedStore: ObservableObject {
                 async let prof = bsky.profile(actor: profile.handle)
                 async let feed = bsky.authorFeed(actor: profile.handle)
                 if let p = try? await prof {
-                    profiles[profile.id] = p
+                    profiles[pKey] = p
+                    profiles[Self.profileKey(for: p)] = p
                 }
                 let res = try await feed
                 let posts = Self.unique(res.posts)
@@ -633,7 +668,8 @@ final class FeedStore: ObservableObject {
             case .x:
                 let res = try await xActions.userProfileAndTweets(handle: profile.handle)
                 if let p = res.profile {
-                    profiles[profile.id] = p
+                    profiles[pKey] = p
+                    profiles[Self.profileKey(for: p)] = p
                 }
                 let posts = Self.unique(res.posts)
                 st.posts = posts
@@ -661,7 +697,6 @@ final class FeedStore: ObservableObject {
             var st = State(); st.posts = posts; st.loadedOnce = true
             states["notif"] = st
             registerQuotes(posts)
-            let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             var seenNotif = Set<String>()
             notifs = r.items.compactMap { n in
                 let id = n.uri + ":" + n.reason + ":" + n.indexedAt
@@ -674,11 +709,12 @@ final class FeedStore: ObservableObject {
                 } else {
                     targetPostID = nil
                 }
+                let displayName = (n.author.displayName?.isEmpty == false) ? (n.author.displayName ?? n.author.handle) : n.author.handle
                 return NotifItem(
                     id: id, reason: n.reason,
-                    name: (n.author.displayName?.isEmpty == false) ? n.author.displayName! : n.author.handle,
+                    name: displayName,
                     handle: n.author.handle, avatar: n.author.avatar.flatMap(URL.init(string:)),
-                    date: f.date(from: n.indexedAt) ?? ISO8601DateFormatter().date(from: n.indexedAt) ?? Date(),
+                    date: BlueskyClient.parseDate(n.indexedAt),
                     postID: targetPostID)
             }
         } catch {
@@ -701,13 +737,19 @@ final class FeedStore: ObservableObject {
     func parents(for post: Post) -> [Post] { states["parents:\(post.id)"]?.posts ?? [] }
     func replies(for post: Post) -> State { states["thread:\(post.id)"] ?? State() }
 
-    /// Apply a change to every copy of a post (it can sit in several feeds at once).
+    /// Apply a change to every copy of a post (it can sit in several feeds at once) in a single state update.
     private func mutate(_ id: String, _ body: (inout Post) -> Void) {
-        for (k, var s) in states {
+        var next = states
+        var changed = false
+        for (k, var s) in next {
             if let i = s.posts.firstIndex(where: { $0.id == id }) {
                 body(&s.posts[i])
-                states[k] = s
+                next[k] = s
+                changed = true
             }
+        }
+        if changed {
+            states = next
         }
         if let bi = bookmarks.firstIndex(where: { $0.id == id }) {
             body(&bookmarks[bi])
@@ -746,8 +788,12 @@ final class FeedStore: ObservableObject {
     }
 
     private static func writeBookmarks(_ posts: [Post]) {
-        guard let u = bookmarksURL(), let d = try? JSONEncoder().encode(posts) else { return }
-        try? d.write(to: u, options: .atomic)
+        guard let u = bookmarksURL() else { return }
+        let snapshot = posts
+        Task.detached(priority: .utility) {
+            guard let d = try? JSONEncoder().encode(snapshot) else { return }
+            try? d.write(to: u, options: .atomic)
+        }
     }
 
     func loadThread(_ post: Post) async {

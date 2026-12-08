@@ -6,7 +6,6 @@ struct PostRow: View {
     let post: Post
     var onOpen: () -> Void = {}
     var onReply: () -> Void = {}
-    @EnvironmentObject var theme: Theme
     @Environment(\.openProfile) private var openProfile
 
     var body: some View {
@@ -311,13 +310,42 @@ func compact(_ n: Int) -> String {
     return "\(n)"
 }
 
+private final class LinkifiedBox: NSObject {
+    let value: AttributedString
+    init(_ v: AttributedString) { value = v }
+}
+
+private enum RichTextParsers {
+    static let detectorLock = NSLock()
+    static let linkDetector: NSDataDetector? = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+    static let handleRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9._%+-])@([A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?)"#
+    )
+    static let cache: NSCache<NSString, LinkifiedBox> = {
+        let c = NSCache<NSString, LinkifiedBox>()
+        c.countLimit = 400
+        return c
+    }()
+}
+
 func linkified(_ s: String, network: Network = .x) -> AttributedString {
+    if !s.contains("@") && !s.contains(".") && !s.contains("://") {
+        return AttributedString(s)
+    }
+    let cacheKey = "\(network.rawValue)|\(s)" as NSString
+    if let hit = RichTextParsers.cache.object(forKey: cacheKey) {
+        return hit.value
+    }
+
     let ms = NSMutableAttributedString(string: s)
     let fullRange = NSRange(location: 0, length: (s as NSString).length)
     var linkedRanges: [NSRange] = []
 
-    if let det = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
-        for m in det.matches(in: s, range: fullRange) {
+    if (s.contains(".") || s.contains("://")), let det = RichTextParsers.linkDetector {
+        RichTextParsers.detectorLock.lock()
+        let matches = det.matches(in: s, range: fullRange)
+        RichTextParsers.detectorLock.unlock()
+        for m in matches {
             if let url = m.url {
                 ms.addAttribute(.link, value: url, range: m.range)
                 linkedRanges.append(m.range)
@@ -327,8 +355,7 @@ func linkified(_ s: String, network: Network = .x) -> AttributedString {
 
     // Detect @handles (both Twitter @user and Bluesky @user.bsky.social / custom domains),
     // skipping email addresses and ranges already matched as URLs.
-    let pattern = #"(?<![A-Za-z0-9._%+-])@([A-Za-z0-9_](?:[A-Za-z0-9_.-]*[A-Za-z0-9_])?)"#
-    if let rx = try? NSRegularExpression(pattern: pattern) {
+    if s.contains("@"), let rx = RichTextParsers.handleRegex {
         let ns = s as NSString
         for m in rx.matches(in: s, range: fullRange) {
             let overlapsURL = linkedRanges.contains { NSIntersectionRange($0, m.range).length > 0 }
@@ -343,7 +370,9 @@ func linkified(_ s: String, network: Network = .x) -> AttributedString {
             }
         }
     }
-    return (try? AttributedString(ms)) ?? AttributedString(s)
+    let result = (try? AttributedString(ms)) ?? AttributedString(s)
+    RichTextParsers.cache.setObject(LinkifiedBox(result), forKey: cacheKey)
+    return result
 }
 
 /// Renders text with tappable URLs and `@handle` mentions that navigate directly to `ProfileView`.
@@ -451,7 +480,14 @@ final class LinkPreviewLoader {
         if let existing = inflight[url] {
             task = existing
         } else {
-            task = Task.detached(priority: .utility) { [cache] in
+            task = Task.detached(priority: .utility) { [weak self, cache] in
+                defer {
+                    if let self {
+                        self.lock.lock()
+                        self.inflight[url] = nil
+                        self.lock.unlock()
+                    }
+                }
                 let result = await Self.fetch(url)
                 cache.setObject(Box(result), forKey: url as NSURL)
                 return result
@@ -459,14 +495,15 @@ final class LinkPreviewLoader {
             inflight[url] = task
         }
         lock.unlock()
-        let res = await task.value
-        lock.lock(); inflight[url] = nil; lock.unlock()
-        return res
+        return await task.value
     }
 
     static func firstPreviewableURL(in text: String) -> URL? {
-        guard let det = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return nil }
+        guard text.contains("://") || text.contains(".") else { return nil }
+        guard let det = RichTextParsers.linkDetector else { return nil }
+        RichTextParsers.detectorLock.lock()
         let matches = det.matches(in: text, range: NSRange(location: 0, length: (text as NSString).length))
+        RichTextParsers.detectorLock.unlock()
         for m in matches {
             guard let url = m.url,
                   let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
@@ -499,6 +536,10 @@ final class LinkPreviewLoader {
         }
         return nil
     }
+
+    private static let metaTagRegex = try? NSRegularExpression(pattern: "<meta\\s+[^>]*>", options: [.caseInsensitive])
+    private static let contentAttrRegex = try? NSRegularExpression(pattern: "content\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')", options: [.caseInsensitive])
+    private static let titleTagRegex = try? NSRegularExpression(pattern: "<title[^>]*>([\\s\\S]*?)</title>", options: [.caseInsensitive])
 
     private static func fetch(_ url: URL) async -> LinkPreview? {
         // Fast path for YouTube: oEmbed returns title + author in ~100ms, thumbnail is deterministic.
@@ -533,7 +574,7 @@ final class LinkPreviewLoader {
               let mime = http.mimeType?.lowercased(), mime.contains("html") else { return nil }
         let headData = data.prefix(65_536)
         let html = String(decoding: headData, as: UTF8.self)
-        let title = metaContent(in: html, keys: ["og:title", "twitter:title"]) ?? tagContent(in: html, tag: "title")
+        let title = metaContent(in: html, keys: ["og:title", "twitter:title"]) ?? titleTagContent(in: html)
         guard let title, !title.isEmpty else { return nil }
         let desc = metaContent(in: html, keys: ["og:description", "twitter:description", "description"]) ?? ""
         let imgStr = metaContent(in: html, keys: ["og:image", "twitter:image", "twitter:image:src"])
@@ -542,7 +583,7 @@ final class LinkPreviewLoader {
     }
 
     private static func metaContent(in html: String, keys: [String]) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: "<meta\\s+[^>]*>", options: [.caseInsensitive]) else { return nil }
+        guard let regex = metaTagRegex else { return nil }
         let ns = html as NSString
         let matches = regex.matches(in: html, range: NSRange(location: 0, length: ns.length))
         for key in keys {
@@ -551,15 +592,14 @@ final class LinkPreviewLoader {
                 let tag = ns.substring(with: m.range)
                 let low = tag.lowercased()
                 guard low.contains("\"\(lowerKey)\"") || low.contains("'\(lowerKey)'") else { continue }
-                if let val = attr("content", in: tag), !val.isEmpty { return val }
+                if let val = contentAttr(in: tag), !val.isEmpty { return val }
             }
         }
         return nil
     }
 
-    private static func attr(_ name: String, in tag: String) -> String? {
-        let pattern = "\(name)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+    private static func contentAttr(in tag: String) -> String? {
+        guard let regex = contentAttrRegex else { return nil }
         let ns = tag as NSString
         guard let m = regex.firstMatch(in: tag, range: NSRange(location: 0, length: ns.length)) else { return nil }
         if m.range(at: 1).location != NSNotFound { return ns.substring(with: m.range(at: 1)) }
@@ -567,9 +607,8 @@ final class LinkPreviewLoader {
         return nil
     }
 
-    private static func tagContent(in html: String, tag: String) -> String? {
-        let pattern = "<\(tag)[^>]*>([\\s\\S]*?)</\(tag)>"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+    private static func titleTagContent(in html: String) -> String? {
+        guard let regex = titleTagRegex else { return nil }
         let ns = html as NSString
         guard let m = regex.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)),
               m.range(at: 1).location != NSNotFound else { return nil }

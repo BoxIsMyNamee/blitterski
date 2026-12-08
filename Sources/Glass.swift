@@ -165,8 +165,8 @@ struct SwipeRow<Content: View>: View {
         }
     }
 
-    private func end() {
-        let fire = armed
+    private func end(_ cancelled: Bool) {
+        let fire = armed && !cancelled
         withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { dx = 0 }
         armed = false
         if fire { onLike() }
@@ -189,7 +189,7 @@ struct SwipeRow<Content: View>: View {
 /// Attaches a left-only horizontal pan recognizer to the enclosing scroll view, scoped to this row's frame.
 struct SwipeCatcher: UIViewRepresentable {
     let onChange: (CGFloat) -> Void
-    let onEnd: () -> Void
+    let onEnd: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -218,7 +218,7 @@ struct SwipeCatcher: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var onChange: (CGFloat) -> Void = { _ in }
-        var onEnd: () -> Void = {}
+        var onEnd: (Bool) -> Void = { _ in }
         private weak var probe: UIView?
         private weak var host: UIView?
         private var pan: UIPanGestureRecognizer?
@@ -239,6 +239,7 @@ struct SwipeCatcher: UIViewRepresentable {
         func detach() {
             if let g = pan { host?.removeGestureRecognizer(g) }
             pan = nil
+            host = nil
         }
 
         func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
@@ -265,7 +266,8 @@ struct SwipeCatcher: UIViewRepresentable {
             guard let probe else { return }
             switch g.state {
             case .changed: onChange(g.translation(in: probe).x)
-            case .ended, .cancelled, .failed: onEnd()
+            case .ended: onEnd(false)
+            case .cancelled, .failed: onEnd(true)
             default: break
             }
         }

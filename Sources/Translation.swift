@@ -36,21 +36,42 @@ final class Translator: ObservableObject {
         apiKey = Secrets.load(String.self, key: Self.keyName) ?? ""
     }
 
+    private static let langCache: NSCache<NSString, NSNumber> = {
+        let c = NSCache<NSString, NSNumber>()
+        c.countLimit = 500
+        return c
+    }()
+
     /// Returns true if `text` appears to be written in a language other than the device's primary language.
     static func needsTranslation(_ text: String) -> Bool {
-        let cleaned = stripURLsAndHandles(text)
-        guard cleaned.count >= 12 else { return false }
-        let rec = NLLanguageRecognizer()
-        rec.processString(cleaned)
-        guard let lang = rec.dominantLanguage, lang != .undetermined else { return false }
         let preferred = (Locale.preferredLanguages.first ?? "en")
             .split(separator: "-").first
             .map(String.init)?.lowercased() ?? "en"
+        let cacheKey = "\(preferred)|\(text)" as NSString
+        if let hit = langCache.object(forKey: cacheKey) {
+            return hit.boolValue
+        }
+        let cleaned = stripURLsAndHandles(text)
+        guard cleaned.count >= 12 else {
+            langCache.setObject(NSNumber(value: false), forKey: cacheKey)
+            return false
+        }
+        let rec = NLLanguageRecognizer()
+        rec.processString(cleaned)
+        guard let lang = rec.dominantLanguage, lang != .undetermined else {
+            langCache.setObject(NSNumber(value: false), forKey: cacheKey)
+            return false
+        }
         let detected = lang.rawValue.split(separator: "-").first.map(String.init)?.lowercased() ?? ""
-        guard !detected.isEmpty, detected != preferred else { return false }
+        guard !detected.isEmpty, detected != preferred else {
+            langCache.setObject(NSNumber(value: false), forKey: cacheKey)
+            return false
+        }
         let hyps = rec.languageHypotheses(withMaximum: 2)
         let confidence = hyps[lang] ?? 0
-        return confidence >= 0.65
+        let result = confidence >= 0.65
+        langCache.setObject(NSNumber(value: result), forKey: cacheKey)
+        return result
     }
 
     private static func stripURLsAndHandles(_ text: String) -> String {
@@ -246,6 +267,7 @@ final class VideoSubtitleService: ObservableObject {
 
     private var prefetchQueue: [PostVideo] = []
     private var queuedURLs: Set<URL> = []
+    private var diskMisses: Set<URL> = []
     private let maxConcurrentPrefetch = 2
 
     func activeText(for url: URL, at seconds: Double) -> String? {
@@ -265,9 +287,12 @@ final class VideoSubtitleService: ObservableObject {
         for v in videos where !v.gif {
             let keyURL = v.url
             if cuesByURL[keyURL] != nil || loadingURLs.contains(keyURL) || queuedURLs.contains(keyURL) { continue }
-            if let disk = Self.readDiskCache(for: keyURL) {
-                cuesByURL[keyURL] = disk
-                continue
+            if !diskMisses.contains(keyURL) {
+                if let disk = Self.readDiskCache(for: keyURL) {
+                    cuesByURL[keyURL] = disk
+                    continue
+                }
+                diskMisses.insert(keyURL)
             }
             queuedURLs.insert(keyURL)
             prefetchQueue.append(v)
@@ -286,9 +311,12 @@ final class VideoSubtitleService: ObservableObject {
     func ensureSubtitles(for video: PostVideo) {
         let keyURL = video.url
         if cuesByURL[keyURL] != nil || loadingURLs.contains(keyURL) { return }
-        if let disk = Self.readDiskCache(for: keyURL) {
-            cuesByURL[keyURL] = disk
-            return
+        if !diskMisses.contains(keyURL) {
+            if let disk = Self.readDiskCache(for: keyURL) {
+                cuesByURL[keyURL] = disk
+                return
+            }
+            diskMisses.insert(keyURL)
         }
         let apiKey = Translator.shared.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !apiKey.isEmpty else {
@@ -309,7 +337,8 @@ final class VideoSubtitleService: ObservableObject {
                 self.cuesByURL[keyURL] = cues
                 self.errors[keyURL] = nil
                 if !cues.isEmpty {
-                    Self.writeDiskCache(cues, for: keyURL)
+                    self.diskMisses.remove(keyURL)
+                    Self.writeDiskCacheAsync(cues, for: keyURL)
                 }
             case .failure(let err):
                 self.errors[keyURL] = err.localizedDescription
@@ -488,8 +517,11 @@ final class VideoSubtitleService: ObservableObject {
         return cues
     }
 
-    private static func writeDiskCache(_ cues: [SubtitleCue], for url: URL) {
-        guard !cues.isEmpty, let u = cacheURL(for: url), let d = try? JSONEncoder().encode(cues) else { return }
-        try? d.write(to: u, options: .atomic)
+    private static func writeDiskCacheAsync(_ cues: [SubtitleCue], for url: URL) {
+        guard !cues.isEmpty, let u = cacheURL(for: url) else { return }
+        Task.detached(priority: .utility) {
+            guard let d = try? JSONEncoder().encode(cues) else { return }
+            try? d.write(to: u, options: .atomic)
+        }
     }
 }

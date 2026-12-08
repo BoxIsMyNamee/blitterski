@@ -27,12 +27,17 @@ final class Theme: ObservableObject {
     ]
 
     @Published var hex: String {
-        didSet { UserDefaults.standard.set(hex, forKey: "accent.hex") }
+        didSet {
+            accent = Color(hex: hex)
+            UserDefaults.standard.set(hex, forKey: "accent.hex")
+        }
     }
 
-    var accent: Color { Color(hex: hex) }
+    private(set) var accent: Color
 
     init() {
-        hex = UserDefaults.standard.string(forKey: "accent.hex") ?? "1DA1F2"
+        let saved = UserDefaults.standard.string(forKey: "accent.hex") ?? "1DA1F2"
+        hex = saved
+        accent = Color(hex: saved)
     }
 }

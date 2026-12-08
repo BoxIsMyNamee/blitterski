@@ -50,6 +50,7 @@ struct RootView: View {
             .task(id: store.toast) {
                 guard store.toast != nil else { return }
                 try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled else { return }
                 store.toast = nil
             }
     }
@@ -146,16 +147,6 @@ struct FeedAccessory: View {
     }
 }
 #endif
-
-struct PlaceholderView: View {
-    let title: String
-    var body: some View {
-        VStack(spacing: 8) {
-            Text(title).font(.title2.bold())
-            Text("Coming soon").foregroundStyle(.secondary)
-        }
-    }
-}
 
 // MARK: - Home
 
@@ -279,8 +270,9 @@ struct FeedPage: View {
                         Text("Nothing here yet. Connect your accounts in Settings (profile tab).")
                             .font(.footnote).foregroundStyle(.secondary).padding()
                     }
+                    let lastID = state.posts.last?.id
                     ForEach(state.posts) { p in
-                        row(p, lastID: state.posts.last?.id)
+                        row(p, lastID: lastID)
                     }
                     if state.loading && !state.posts.isEmpty {
                         ProgressView().frame(maxWidth: .infinity).padding()
@@ -337,8 +329,11 @@ struct FeedPage: View {
             Divider()
         }
         .onAppear {
-            if isActive, let idx = store.state(for: feed).posts.firstIndex(where: { $0.id == p.id }) {
-                prefetchSubtitlesAhead(from: idx, in: store.state(for: feed).posts)
+            if isActive && VideoPrefs.shared.captionsEnabled && Translator.shared.hasGeminiKey {
+                let posts = store.state(for: feed).posts
+                if let idx = posts.firstIndex(where: { $0.id == p.id }) {
+                    prefetchSubtitlesAhead(from: idx, in: posts)
+                }
             }
             if p.id == lastID { Task { await store.loadMore(feed) } }
         }

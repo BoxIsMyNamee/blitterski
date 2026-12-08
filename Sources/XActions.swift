@@ -99,8 +99,15 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         guard let targetID = detailTargetID, detailCont != nil else { return }
         if url.contains("focalTweetId") && !url.contains(targetID) { return }
         guard body.contains("threaded_conversation_with_injections_v2") else { return }
-        let parsed = XTimelineParser.parseThread(Data(body.utf8), focalID: targetID)
-        finishDetail(parsed)
+        let token = detailToken
+        let data = Data(body.utf8)
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let parsed = XTimelineParser.parseThread(data, focalID: targetID)
+            await MainActor.run {
+                guard let self, self.detailToken == token else { return }
+                self.finishDetail(parsed)
+            }
+        }
     }
 
     private func finishDetail(_ result: (parents: [Post], replies: [Post])?) {
@@ -112,8 +119,15 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
     private func handleSearch(body: String) {
         guard searchCont != nil, (body.contains("search_timeline") || body.contains("instructions")) else { return }
-        let parsed = XTimelineParser.parseSearch(Data(body.utf8))
-        finishSearch(parsed)
+        let token = searchToken
+        let data = Data(body.utf8)
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let parsed = XTimelineParser.parseSearch(data)
+            await MainActor.run {
+                guard let self, self.searchToken == token else { return }
+                self.finishSearch(parsed)
+            }
+        }
     }
 
     private func finishSearch(_ result: (posts: [Post], users: [UserProfile])?) {
@@ -124,9 +138,16 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
     private func handleUserTweets(body: String) {
         guard profileCont != nil, body.contains("instructions") else { return }
-        let posts = XTimelineParser.parseUserTweets(Data(body.utf8))
-        guard !posts.isEmpty else { return }
-        finishProfile((capturedProfile, posts))
+        let token = profileToken
+        let data = Data(body.utf8)
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let posts = XTimelineParser.parseUserTweets(data)
+            guard !posts.isEmpty else { return }
+            await MainActor.run {
+                guard let self, self.profileToken == token else { return }
+                self.finishProfile((self.capturedProfile, posts))
+            }
+        }
     }
 
     private func finishProfile(_ result: (profile: UserProfile?, posts: [Post])?) {
@@ -275,16 +296,13 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
               let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else {
             return []
         }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let isoBasic = ISO8601DateFormatter()
         return arr.compactMap { item in
             guard let id = item["id"] as? String,
                   let handle = item["handle"] as? String else { return nil }
             let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? handle
             let text = (item["text"] as? String) ?? ""
             let dtStr = (item["dt"] as? String) ?? ""
-            let date = iso.date(from: dtStr) ?? isoBasic.date(from: dtStr) ?? Date()
+            let date = dtStr.isEmpty ? Date() : BlueskyClient.parseDate(dtStr)
             let avStr = (item["av"] as? String)?.replacingOccurrences(of: "_normal.", with: "_bigger.")
             let avURL = avStr.flatMap { $0.isEmpty ? nil : URL(string: $0) } ?? fallbackProfile?.avatarURL
             let imgs = ((item["imgs"] as? [String]) ?? []).compactMap(URL.init(string:))
@@ -523,27 +541,36 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
     // MARK: Navigation
 
+    private var activeNav: WKNavigation?
+
     private func load(_ url: URL) async {
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
             navCont = c
             let token = UUID()
             navToken = token
-            webView.load(URLRequest(url: url))
-            Task { @MainActor in
+            activeNav = webView.load(URLRequest(url: url))
+            Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 20_000_000_000)
-                if self.navToken == token { self.finishNav() }
+                if self?.navToken == token { self?.finishNav() }
             }
         }
     }
 
     private func finishNav() {
+        activeNav = nil
         navCont?.resume()
         navCont = nil
     }
 
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finishNav() }
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { finishNav() }
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { finishNav() }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if activeNav == nil || navigation === activeNav { finishNav() }
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if activeNav == nil || navigation === activeNav { finishNav() }
+    }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if activeNav == nil || navigation === activeNav { finishNav() }
+    }
 
     // MARK: Page script (function body: has `op`, `id`, `text`)
 

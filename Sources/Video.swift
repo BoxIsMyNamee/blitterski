@@ -136,6 +136,16 @@ final class VideoPlayerPool {
     private var order: [URL] = []
     private let maxCached = 4
 
+    private init() {
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.evictAllIdle() }
+        }
+    }
+
     func model(for video: PostVideo) -> VideoPlayerModel {
         if let existing = models[video.url] {
             order.removeAll { $0 == video.url }
@@ -149,13 +159,25 @@ final class VideoPlayerPool {
         return m
     }
 
+    private func isProtected(_ url: URL) -> Bool {
+        url == VideoCoordinator.shared.fullScreenURL
+            || url == VideoCoordinator.shared.pipModel?.primaryURL
+            || url == VideoCoordinator.shared.inAppPiP?.video.url
+    }
+
+    private func evictAllIdle() {
+        let idle = order.filter { !isProtected($0) }
+        for url in idle {
+            order.removeAll { $0 == url }
+            if let m = models.removeValue(forKey: url) {
+                m.teardown()
+            }
+        }
+    }
+
     private func evictIfNeeded() {
         while order.count > maxCached {
-            guard let oldest = order.first(where: { url in
-                url != VideoCoordinator.shared.fullScreenURL &&
-                url != VideoCoordinator.shared.pipModel?.primaryURL &&
-                url != VideoCoordinator.shared.inAppPiP?.video.url
-            }) else { break }
+            guard let oldest = order.first(where: { !isProtected($0) }) else { break }
             order.removeAll { $0 == oldest }
             if let m = models.removeValue(forKey: oldest) {
                 m.teardown()
@@ -257,8 +279,11 @@ final class VideoPlayerModel: ObservableObject {
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             guard let self, !self.isScrubbing else { return }
             let secs = time.seconds
-            if secs.isFinite && secs >= 0 { self.currentTime = secs }
-            if let dur = self.player.currentItem?.duration.seconds, dur.isFinite && dur > 0 {
+            if secs.isFinite && secs >= 0 && abs(self.currentTime - secs) >= 0.05 {
+                self.currentTime = secs
+            }
+            if let dur = self.player.currentItem?.duration.seconds,
+               dur.isFinite && dur > 0 && abs(self.duration - dur) >= 0.05 {
                 self.duration = dur
             }
         }
@@ -331,7 +356,7 @@ final class VideoPlayerModel: ObservableObject {
         itemObservers.append(nc.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-                self?.startPlayback()
+                DispatchQueue.main.async { self?.startPlayback() }
             }
         })
         itemObservers.append(nc.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
@@ -436,8 +461,8 @@ final class VideoPlayerModel: ObservableObject {
         currentTime = clamped
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-            guard let self, resumeIfPlaying else { return }
-            self.startPlayback()
+            guard resumeIfPlaying else { return }
+            DispatchQueue.main.async { self?.startPlayback() }
         }
     }
 
@@ -923,7 +948,7 @@ struct InlineVideo: View {
     }
 }
 
-private struct ClearFullScreenBackground: ViewModifier {
+struct ClearFullScreenBackground: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 16.4, *) {
             content.presentationBackground(.clear)
@@ -1367,10 +1392,11 @@ struct VideoViewer: View {
             let dest = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
             try FileManager.default.moveItem(at: tmp, to: dest)
             let saver = PhotoSaver { ok in
+                try? FileManager.default.removeItem(at: dest)
                 saving = false
                 flash(ok ? "Saved to Photos" : "Couldn't save (allow Photos access)")
             }
-            PhotoSaver.keep = saver
+            PhotoSaver.retain(saver)
             UISaveVideoAtPathToSavedPhotosAlbum(dest.path, saver, #selector(PhotoSaver.videoDone(_:error:context:)), nil)
         } catch {
             saving = false

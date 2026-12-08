@@ -496,7 +496,7 @@ struct NotificationsView: View {
             }
             .listStyle(.plain)
             .refreshable { await store.loadNotifications() }
-            .task { await store.loadNotifications() }
+            .task(id: store.bskyHandle) { await store.loadNotifications() }
             .task(id: store.notifs.count) {
                 let urls = store.notifs.prefix(40).compactMap(\.avatar)
                 await ImageLoader.shared.prefetch(urls)
