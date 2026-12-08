@@ -340,13 +340,14 @@ actor BlueskyClient {
     }
 
     /// Parents above a post (oldest first) and replies under it (flattened depth-first).
-    func threadWithParents(uri: String) async throws -> (parents: [Post], replies: [Post]) {
+    func threadWithParents(uri: String) async throws -> (focal: Post?, parents: [Post], replies: [Post]) {
         let data = try await get("app.bsky.feed.getPostThread", [
             URLQueryItem(name: "uri", value: uri),
             URLQueryItem(name: "depth", value: "3"),
             URLQueryItem(name: "parentHeight", value: "10"),
         ])
         let r = try JSONDecoder().decode(BskyThreadResponse.self, from: data)
+        let focal = r.thread.post.map { BlueskyClient.map($0, repostedBy: nil) }
         var parents: [Post] = []
         var cur = r.thread.parent
         var seenParents = Set<String>()
@@ -367,7 +368,7 @@ actor BlueskyClient {
             }
         }
         walk(r.thread.replies)
-        return (parents, replies)
+        return (focal, parents, replies)
     }
 
     /// Replies under a post, flattened depth-first.

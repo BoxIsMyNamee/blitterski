@@ -761,6 +761,20 @@ final class FeedStore: ObservableObject {
             let replies: [Post]
             if post.network == .bluesky {
                 let res = try await bsky.threadWithParents(uri: post.id)
+                if let focal = res.focal {
+                    mutate(id: post.id) { p in
+                        p.replyCount = focal.replyCount
+                        p.repostCount = focal.repostCount
+                        p.likeCount = focal.likeCount
+                        p.liked = focal.liked
+                        p.reposted = focal.reposted
+                        p.likeRecord = focal.likeRecord
+                        p.repostRecord = focal.repostRecord
+                        if p.images.isEmpty { p.images = focal.images }
+                        if p.videos.isEmpty { p.videos = focal.videos }
+                        if p.linkPreview == nil { p.linkPreview = focal.linkPreview }
+                    }
+                }
                 parents = Self.unique(res.parents)
                 replies = Self.unique(res.replies)
             } else {

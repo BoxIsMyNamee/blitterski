@@ -162,17 +162,6 @@ struct PostActions: View {
             Spacer(minLength: 8)
 
             Menu {
-                Button {
-                    Task { await store.sendFeedFeedback(post, more: true) }
-                } label: {
-                    Label("Show more like this", systemImage: "hand.thumbsup")
-                }
-                Button {
-                    Task { await store.sendFeedFeedback(post, more: false) }
-                } label: {
-                    Label("Show less like this", systemImage: "hand.thumbsdown")
-                }
-                Divider()
                 if !post.text.isEmpty {
                     Button {
                         if Translator.shared.hasGeminiKey {
@@ -198,6 +187,17 @@ struct PostActions: View {
                         Label("Copy link", systemImage: "link")
                     }
                     Link(destination: url) { Label("Open original", systemImage: "safari") }
+                }
+                Divider()
+                Button {
+                    Task { await store.sendFeedFeedback(post, more: true) }
+                } label: {
+                    Label("Show more like this", systemImage: "hand.thumbsup")
+                }
+                Button {
+                    Task { await store.sendFeedFeedback(post, more: false) }
+                } label: {
+                    Label("Show less like this", systemImage: "hand.thumbsdown")
                 }
             } label: {
                 Image(systemName: "ellipsis")
