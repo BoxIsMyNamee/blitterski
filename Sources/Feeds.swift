@@ -112,6 +112,17 @@ final class FeedStore: ObservableObject {
     @Published var notifError: String?
     @Published var searchError: String?
     @Published var searching = false
+    @Published var searchUsers: [UserProfile] = []
+    @Published var searchQuery = ""
+    @Published var searchTab: SearchTab = .top
+    @Published var searchScope: SearchScope = .all
+    @Published var searchLoadedOnce = false
+    @Published var recentSearches: [String] = [] {
+        didSet { UserDefaults.standard.set(recentSearches, forKey: "search.recent") }
+    }
+    @Published private(set) var profiles: [String: UserProfile] = [:]
+
+    private var searchTask: Task<Void, Never>?
 
     let x = XWebSource()
     let xActions = XActionRunner()
@@ -119,6 +130,7 @@ final class FeedStore: ObservableObject {
 
     init() {
         xConnected = XSession.load() != nil
+        recentSearches = UserDefaults.standard.stringArray(forKey: "search.recent") ?? []
     }
 
     func bootstrap() async {
@@ -329,21 +341,232 @@ final class FeedStore: ObservableObject {
         catch { return (([], cursor), error) }
     }
 
-    // MARK: Search and notifications (Bluesky)
+    // MARK: Search (Twitter + Bluesky) and Profiles
 
-    func search(_ q: String) async {
-        let query = q.trimmingCharacters(in: .whitespaces)
+    func addRecentSearch(_ q: String) {
+        let trimmed = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var list = recentSearches.filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
+        list.insert(trimmed, at: 0)
+        recentSearches = Array(list.prefix(10))
+    }
+
+    func removeRecentSearch(_ q: String) {
+        recentSearches.removeAll { $0 == q }
+    }
+
+    func clearRecentSearches() {
+        recentSearches = []
+    }
+
+    func clearSearchResults() {
+        searchTask?.cancel()
+        searchTask = nil
+        searching = false
+        searchError = nil
+        searchLoadedOnce = false
+        searchUsers = []
+        states["search"] = State()
+    }
+
+    func search(_ q: String, tab: SearchTab? = nil, scope: SearchScope? = nil) {
+        let query = q.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
-        searching = true; searchError = nil
-        do {
-            let results = Self.unique(try await bsky.search(query: query))
-            var st = State(); st.posts = results; st.loadedOnce = true
+        let activeTab = tab ?? searchTab
+        let activeScope = scope ?? searchScope
+        searchQuery = query
+        searchTab = activeTab
+        searchScope = activeScope
+        addRecentSearch(query)
+
+        searchTask?.cancel()
+        searchTask = Task { [weak self] in
+            await self?.runSearch(query: query, tab: activeTab, scope: activeScope)
+        }
+    }
+
+    private func runSearch(query: String, tab: SearchTab, scope: SearchScope) async {
+        let wantX = (scope == .all || scope == .x) && xConnected
+        let wantBsky = (scope == .all || scope == .bluesky) && bskyHandle != nil
+
+        guard wantX || wantBsky else {
+            searching = false
+            searchLoadedOnce = true
+            searchUsers = []
+            states["search"] = State()
+            switch scope {
+            case .x: searchError = "Sign in to Twitter in Settings to search Twitter."
+            case .bluesky: searchError = "Sign in to Bluesky in Settings to search Bluesky."
+            case .all: searchError = "Sign in to Twitter or Bluesky in Settings to search."
+            }
+            return
+        }
+
+        searching = true
+        searchError = nil
+        searchLoadedOnce = false
+        searchUsers = []
+        states["search"] = State()
+
+        var bPosts: [Post] = []
+        var bUsers: [UserProfile] = []
+        var xPosts: [Post] = []
+        var xUsers: [UserProfile] = []
+        var errors: [String] = []
+
+        func publish() {
+            let posts: [Post]
+            switch tab {
+            case .top:
+                posts = Self.unique(Self.mix(xPosts, bPosts))
+            case .latest:
+                posts = Self.unique(xPosts + bPosts).sorted { $0.createdAt > $1.createdAt }
+            case .people:
+                posts = []
+            }
+            var st = State()
+            st.posts = posts
+            st.loadedOnce = true
             states["search"] = st
-            registerQuotes(results)
-        } catch {
-            searchError = bskyHandle == nil ? "Sign in to Bluesky in Settings to search." : error.localizedDescription
+            registerQuotes(posts)
+
+            let combinedUsers = Self.rankUsers(Self.uniqueUsers(xUsers + bUsers), query: query)
+            searchUsers = combinedUsers
+            for u in combinedUsers { profiles[u.id] = u }
+        }
+
+        // Start Twitter search in the background so Bluesky results can appear immediately.
+        let xTask: Task<([Post], [UserProfile], String?), Never>? = wantX ? Task { [xActions] in
+            do {
+                let res = try await xActions.search(query: query, tab: tab)
+                return (res.posts, res.users, nil)
+            } catch is CancellationError {
+                return ([], [], nil)
+            } catch {
+                return ([], [], "Twitter: \(error.localizedDescription)")
+            }
+        } : nil
+
+        if wantBsky {
+            do {
+                switch tab {
+                case .top:
+                    async let p = bsky.search(query: query, sort: "top")
+                    async let u = bsky.searchActors(query: query)
+                    bPosts = (try? await p) ?? []
+                    bUsers = (try? await u) ?? []
+                case .latest:
+                    bPosts = try await bsky.search(query: query, sort: "latest")
+                case .people:
+                    bUsers = try await bsky.searchActors(query: query)
+                }
+            } catch is CancellationError {
+                xTask?.cancel()
+                return
+            } catch {
+                errors.append("Bluesky: \(error.localizedDescription)")
+            }
+            if Task.isCancelled {
+                xTask?.cancel()
+                return
+            }
+            // Show Bluesky results right away while Twitter finishes.
+            publish()
+        }
+
+        if let xTask {
+            let (xp, xu, xErr) = await xTask.value
+            if Task.isCancelled { return }
+            xPosts = xp
+            xUsers = xu
+            if let xErr { errors.append(xErr) }
+            publish()
+        }
+
+        let empty = (states["search"]?.posts.isEmpty ?? true) && searchUsers.isEmpty
+        if empty, !errors.isEmpty {
+            searchError = errors.joined(separator: "\n")
         }
         searching = false
+        searchLoadedOnce = true
+    }
+
+    private static func uniqueUsers(_ users: [UserProfile]) -> [UserProfile] {
+        var seen = Set<String>()
+        return users.filter { seen.insert("\($0.network.rawValue):\($0.handle.lowercased())").inserted }
+    }
+
+    /// Ranks exact and prefix handle/name matches first so searching `@handle` puts the account at #1.
+    private static func rankUsers(_ users: [UserProfile], query: String) -> [UserProfile] {
+        var q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.hasPrefix("@") { q.removeFirst() }
+        guard !q.isEmpty else { return users }
+        func score(_ u: UserProfile) -> Int {
+            let h = u.handle.lowercased()
+            let shortH = h.split(separator: ".").first.map(String.init) ?? h
+            let n = u.name.lowercased()
+            if h == q || shortH == q { return 0 }
+            if h.hasPrefix(q) || shortH.hasPrefix(q) { return 1 }
+            if n == q { return 2 }
+            if n.hasPrefix(q) { return 3 }
+            if h.contains(q) || n.contains(q) { return 4 }
+            return 5
+        }
+        return users.enumerated().sorted { a, b in
+            let sa = score(a.element), sb = score(b.element)
+            if sa != sb { return sa < sb }
+            return a.offset < b.offset
+        }.map(\.element)
+    }
+
+    func profileState(for profile: UserProfile) -> State {
+        states["profile:\(profile.id)"] ?? State()
+    }
+
+    func resolvedProfile(_ profile: UserProfile) -> UserProfile {
+        profiles[profile.id] ?? profile
+    }
+
+    func loadProfile(_ profile: UserProfile) async {
+        let key = "profile:\(profile.id)"
+        var st = states[key] ?? State()
+        st.loading = true
+        st.error = nil
+        states[key] = st
+        do {
+            switch profile.network {
+            case .bluesky:
+                async let prof = bsky.profile(actor: profile.handle)
+                async let feed = bsky.authorFeed(actor: profile.handle)
+                if let p = try? await prof {
+                    profiles[profile.id] = p
+                }
+                let res = try await feed
+                let posts = Self.unique(res.posts)
+                st.posts = posts
+                st.bskyCursor = res.cursor
+                st.error = nil
+                registerQuotes(posts)
+            case .x:
+                let res = try await xActions.userProfileAndTweets(handle: profile.handle)
+                if let p = res.profile {
+                    profiles[profile.id] = p
+                }
+                let posts = Self.unique(res.posts)
+                st.posts = posts
+                st.error = nil
+                registerQuotes(posts)
+            }
+        } catch is CancellationError {
+            st.loading = false
+            states[key] = st
+            return
+        } catch {
+            st.error = error.localizedDescription
+        }
+        st.loading = false
+        st.loadedOnce = true
+        states[key] = st
     }
 
     func loadNotifications() async {

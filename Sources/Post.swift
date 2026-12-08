@@ -69,3 +69,32 @@ struct PostVideo: Hashable, Identifiable, Codable {
     /// Plain files can be saved to Photos; HLS-only playlists can't.
     var savable: Bool { saveURL != nil }
 }
+
+/// Network-agnostic user profile for search results and profile screens.
+struct UserProfile: Identifiable, Hashable, Codable {
+    let id: String
+    let network: Network
+    let handle: String
+    let name: String
+    let avatarURL: URL?
+    var bio: String = ""
+    var followersCount: Int? = nil
+    var followingCount: Int? = nil
+    var postsCount: Int? = nil
+    var bannerURL: URL? = nil
+    var verified: Bool = false
+}
+
+enum SearchTab: String, CaseIterable, Identifiable {
+    case top = "Top"
+    case latest = "Latest"
+    case people = "People"
+    var id: String { rawValue }
+}
+
+enum SearchScope: String, CaseIterable, Identifiable {
+    case all = "All"
+    case x = "Twitter"
+    case bluesky = "Bluesky"
+    var id: String { rawValue }
+}

@@ -109,6 +109,130 @@ enum XTimelineParser {
         return false
     }
 
+    /// Parses a SearchTimeline GraphQL response into matching posts and people (skipping promoted entries).
+    static func parseSearch(_ data: Data) -> (posts: [Post], users: [UserProfile]) {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return ([], []) }
+        let instructions = (dig(root, ["data", "search_by_raw_query", "search_timeline", "timeline", "instructions"]) as? [[String: Any]]) ?? []
+        var posts: [Post] = []
+        var users: [UserProfile] = []
+        var seenPosts = Set<String>()
+        var seenUsers = Set<String>()
+
+        func collectFromContainer(_ container: [String: Any], entryId: String?) {
+            if isPromoted(container, entryId: entryId) { return }
+            if var r = dig(container, ["itemContent", "tweet_results", "result"]) as? [String: Any],
+               r["promotedMetadata"] == nil {
+                if let inner = r["tweet"] as? [String: Any] { r = inner }
+                if r["promotedMetadata"] == nil, let p = post(from: r), seenPosts.insert(p.id).inserted {
+                    posts.append(p)
+                }
+            }
+            if let ur = dig(container, ["itemContent", "user_results", "result"]) as? [String: Any],
+               let u = user(from: ur), seenUsers.insert(u.id).inserted {
+                users.append(u)
+            }
+        }
+
+        for ins in instructions {
+            if let entry = ins["entry"] as? [String: Any] {
+                let eid = entry["entryId"] as? String
+                if let content = entry["content"] as? [String: Any] {
+                    collectFromContainer(content, entryId: eid)
+                }
+            }
+            for e in (ins["entries"] as? [[String: Any]]) ?? [] {
+                let eid = e["entryId"] as? String ?? ""
+                if eid.lowercased().contains("promoted") { continue }
+                if let content = e["content"] as? [String: Any] {
+                    collectFromContainer(content, entryId: eid)
+                    for it in (content["items"] as? [[String: Any]]) ?? [] {
+                        let itemID = it["entryId"] as? String
+                        if isPromoted(it, entryId: itemID) { continue }
+                        if let item = it["item"] as? [String: Any] {
+                            collectFromContainer(item, entryId: itemID)
+                        }
+                    }
+                }
+            }
+        }
+        return (posts, users)
+    }
+
+    /// Parses a UserTweets GraphQL response into posts (skipping promoted entries).
+    static func parseUserTweets(_ data: Data) -> [Post] {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [] }
+        let instructions =
+            (dig(root, ["data", "user", "result", "timeline_v2", "timeline", "instructions"]) as? [[String: Any]])
+            ?? (dig(root, ["data", "user", "result", "timeline", "timeline", "instructions"]) as? [[String: Any]])
+            ?? []
+        var posts: [Post] = []
+        var seen = Set<String>()
+
+        func collect(_ container: [String: Any], entryId: String?) {
+            if isPromoted(container, entryId: entryId) { return }
+            guard var r = dig(container, ["itemContent", "tweet_results", "result"]) as? [String: Any],
+                  r["promotedMetadata"] == nil else { return }
+            if let inner = r["tweet"] as? [String: Any] { r = inner }
+            guard r["promotedMetadata"] == nil, let p = post(from: r), seen.insert(p.id).inserted else { return }
+            posts.append(p)
+        }
+
+        for ins in instructions {
+            if let entry = ins["entry"] as? [String: Any],
+               let content = entry["content"] as? [String: Any] {
+                collect(content, entryId: entry["entryId"] as? String)
+            }
+            for e in (ins["entries"] as? [[String: Any]]) ?? [] {
+                let eid = e["entryId"] as? String ?? ""
+                if eid.lowercased().contains("promoted") { continue }
+                if let content = e["content"] as? [String: Any] {
+                    collect(content, entryId: eid)
+                    for it in (content["items"] as? [[String: Any]]) ?? [] {
+                        let itemID = it["entryId"] as? String
+                        if isPromoted(it, entryId: itemID) { continue }
+                        if let item = it["item"] as? [String: Any] {
+                            collect(item, entryId: itemID)
+                        }
+                    }
+                }
+            }
+        }
+        return posts
+    }
+
+    /// Parses a UserByScreenName GraphQL response into a `UserProfile`.
+    static func parseUserByScreenName(_ data: Data) -> UserProfile? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let res = dig(root, ["data", "user", "result"]) as? [String: Any] else { return nil }
+        return user(from: res)
+    }
+
+    static func user(from raw: [String: Any]) -> UserProfile? {
+        let u = (raw["user"] as? [String: Any]) ?? raw
+        let legacy = u["legacy"] as? [String: Any] ?? [:]
+        let handle = (dig(u, ["core", "screen_name"]) as? String) ?? (legacy["screen_name"] as? String) ?? ""
+        guard !handle.isEmpty else { return nil }
+        let name = (dig(u, ["core", "name"]) as? String) ?? (legacy["name"] as? String) ?? handle
+        let rawAvatar = (dig(u, ["avatar", "image_url"]) as? String) ?? (legacy["profile_image_url_https"] as? String)
+        let avatar = rawAvatar?.replacingOccurrences(of: "_normal.", with: "_bigger.")
+        let bio = decodeEntities((legacy["description"] as? String) ?? "")
+        let id = (u["rest_id"] as? String) ?? handle.lowercased()
+        let banner = (legacy["profile_banner_url"] as? String).flatMap(URL.init(string:))
+        return UserProfile(
+            id: "x:\(id)",
+            network: .x,
+            handle: handle,
+            name: name,
+            avatarURL: avatar.flatMap(URL.init(string:)),
+            bio: bio,
+            followersCount: legacy["followers_count"] as? Int,
+            followingCount: legacy["friends_count"] as? Int,
+            postsCount: legacy["statuses_count"] as? Int,
+            bannerURL: banner,
+            verified: (u["is_blue_verified"] as? Bool) ?? (legacy["verified"] as? Bool) ?? false
+        )
+    }
+
     static func post(from raw: [String: Any]) -> Post? {
         var r = raw
         var repostedBy: String?

@@ -121,6 +121,22 @@ struct BskySearchResponse: Decodable {
     let posts: [BskyPost]
 }
 
+struct BskyActor: Decodable {
+    let did: String
+    let handle: String
+    let displayName: String?
+    let avatar: String?
+    let description: String?
+    let banner: String?
+    let followersCount: Int?
+    let followsCount: Int?
+    let postsCount: Int?
+}
+
+struct BskyActorsResponse: Decodable {
+    let actors: [BskyActor]
+}
+
 struct BskyNotifResponse: Decodable {
     let notifications: [BskyNotif]
 }
@@ -209,12 +225,64 @@ actor BlueskyClient {
         return try BlueskyClient.decodeFeed(try await get("app.bsky.feed.getFeed", q))
     }
 
-    func search(query: String) async throws -> [Post] {
+    func search(query: String, sort: String = "top") async throws -> [Post] {
         let data = try await get("app.bsky.feed.searchPosts", [
-            URLQueryItem(name: "q", value: query), URLQueryItem(name: "limit", value: "40"),
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "sort", value: sort),
+            URLQueryItem(name: "limit", value: "35"),
         ])
         let r = try JSONDecoder().decode(BskySearchResponse.self, from: data)
         return r.posts.map { BlueskyClient.map($0, repostedBy: nil) }
+    }
+
+    func searchActors(query: String) async throws -> [UserProfile] {
+        var clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("@") { clean.removeFirst() }
+        guard !clean.isEmpty else { return [] }
+        let data = try await get("app.bsky.actor.searchActors", [
+            URLQueryItem(name: "q", value: clean),
+            URLQueryItem(name: "limit", value: "25"),
+        ])
+        let r = try JSONDecoder().decode(BskyActorsResponse.self, from: data)
+        return r.actors.map(BlueskyClient.mapActor)
+    }
+
+    func profile(actor: String) async throws -> UserProfile {
+        var clean = actor.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("@") { clean.removeFirst() }
+        let data = try await get("app.bsky.actor.getProfile", [
+            URLQueryItem(name: "actor", value: clean),
+        ])
+        let a = try JSONDecoder().decode(BskyActor.self, from: data)
+        return BlueskyClient.mapActor(a)
+    }
+
+    func authorFeed(actor: String, cursor: String? = nil) async throws -> (posts: [Post], cursor: String?) {
+        var clean = actor.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("@") { clean.removeFirst() }
+        var q = [
+            URLQueryItem(name: "actor", value: clean),
+            URLQueryItem(name: "limit", value: "35"),
+            URLQueryItem(name: "filter", value: "posts_no_replies"),
+        ]
+        if let cursor { q.append(URLQueryItem(name: "cursor", value: cursor)) }
+        return try BlueskyClient.decodeFeed(try await get("app.bsky.feed.getAuthorFeed", q))
+    }
+
+    static func mapActor(_ a: BskyActor) -> UserProfile {
+        let name = (a.displayName?.isEmpty == false) ? a.displayName! : a.handle
+        return UserProfile(
+            id: "bsky:\(a.did)",
+            network: .bluesky,
+            handle: a.handle,
+            name: name,
+            avatarURL: a.avatar.flatMap(URL.init(string:)),
+            bio: a.description ?? "",
+            followersCount: a.followersCount,
+            followingCount: a.followsCount,
+            postsCount: a.postsCount,
+            bannerURL: a.banner.flatMap(URL.init(string:))
+        )
     }
 
     /// Recent notifications, plus the posts behind replies, mentions, quotes, likes and reposts so they can be opened.

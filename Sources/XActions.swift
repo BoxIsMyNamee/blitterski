@@ -54,11 +54,18 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     ]
     """
 
-    // MARK: Replies (TweetDetail capture)
+    // MARK: GraphQL captures (TweetDetail, SearchTimeline, UserTweets, UserByScreenName)
 
     private var detailTargetID: String?
     private var detailCont: CheckedContinuation<(parents: [Post], replies: [Post])?, Never>?
     private var detailToken = UUID()
+
+    private var searchCont: CheckedContinuation<(posts: [Post], users: [UserProfile])?, Never>?
+    private var searchToken = UUID()
+
+    private var profileCont: CheckedContinuation<(profile: UserProfile?, posts: [Post])?, Never>?
+    private var profileToken = UUID()
+    private var capturedProfile: UserProfile?
 
     private final class WeakHandler: NSObject, WKScriptMessageHandler {
         weak var target: XActionRunner?
@@ -67,11 +74,25 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             guard let d = m.body as? [String: Any],
                   let url = d["url"] as? String,
                   let body = d["body"] as? String else { return }
-            Task { @MainActor in self.target?.handleDetail(url: url, body: body) }
+            Task { @MainActor in self.target?.handleCapture(url: url, body: body) }
         }
     }
 
     func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {}
+
+    private func handleCapture(url: String, body: String) {
+        if url.contains("/TweetDetail") {
+            handleDetail(url: url, body: body)
+        } else if url.contains("/SearchTimeline") {
+            handleSearch(body: body)
+        } else if url.contains("/UserByScreenName") {
+            if let u = XTimelineParser.parseUserByScreenName(Data(body.utf8)) {
+                capturedProfile = u
+            }
+        } else if url.contains("/UserTweets") {
+            handleUserTweets(body: body)
+        }
+    }
 
     private func handleDetail(url: String, body: String) {
         guard let targetID = detailTargetID, detailCont != nil else { return }
@@ -85,6 +106,30 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         guard let cont = detailCont else { return }
         detailCont = nil
         detailTargetID = nil
+        cont.resume(returning: result)
+    }
+
+    private func handleSearch(body: String) {
+        guard searchCont != nil, body.contains("search_timeline") else { return }
+        let parsed = XTimelineParser.parseSearch(Data(body.utf8))
+        finishSearch(parsed)
+    }
+
+    private func finishSearch(_ result: (posts: [Post], users: [UserProfile])?) {
+        guard let cont = searchCont else { return }
+        searchCont = nil
+        cont.resume(returning: result)
+    }
+
+    private func handleUserTweets(body: String) {
+        guard profileCont != nil, body.contains("instructions") else { return }
+        let posts = XTimelineParser.parseUserTweets(Data(body.utf8))
+        finishProfile((capturedProfile, posts))
+    }
+
+    private func finishProfile(_ result: (profile: UserProfile?, posts: [Post])?) {
+        guard let cont = profileCont else { return }
+        profileCont = nil
         cont.resume(returning: result)
     }
 
@@ -115,10 +160,63 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         }
     }
 
+    private func waitForSearch(timeout: Double, trigger: () -> Void) async -> (posts: [Post], users: [UserProfile])? {
+        if Task.isCancelled { return nil }
+        let token = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<(posts: [Post], users: [UserProfile])?, Never>) in
+                if Task.isCancelled {
+                    cont.resume(returning: nil)
+                    return
+                }
+                self.searchToken = token
+                self.searchCont = cont
+                trigger()
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    guard let self, self.searchToken == token else { return }
+                    self.finishSearch(nil)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.searchToken == token else { return }
+                self.finishSearch(nil)
+            }
+        }
+    }
+
+    private func waitForProfile(timeout: Double, trigger: () -> Void) async -> (profile: UserProfile?, posts: [Post])? {
+        if Task.isCancelled { return nil }
+        let token = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<(profile: UserProfile?, posts: [Post])?, Never>) in
+                if Task.isCancelled {
+                    cont.resume(returning: nil)
+                    return
+                }
+                self.capturedProfile = nil
+                self.profileToken = token
+                self.profileCont = cont
+                trigger()
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    guard let self, self.profileToken == token else { return }
+                    self.finishProfile(nil)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.profileToken == token else { return }
+                self.finishProfile(nil)
+            }
+        }
+    }
+
     private static let detailHook = """
     (function(){
       const post = (url, body) => window.webkit.messageHandlers.xdetail.postMessage({url: url, body: body});
-      const wanted = u => /\\/graphql\\/[^/]+\\/TweetDetail/.test(u || '');
+      const wanted = u => /\\/graphql\\/[^/]+\\/(TweetDetail|SearchTimeline|UserTweets|UserByScreenName)/.test(u || '');
       const of = window.fetch;
       window.fetch = async function(...args) {
         const res = await of.apply(this, args);
@@ -137,6 +235,12 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     })();
     """
 
+    private var isOnX: Bool {
+        let host = webView.url?.host?.lowercased() ?? ""
+        let path = webView.url?.path.lowercased() ?? ""
+        return host.hasSuffix("x.com") && !path.contains("/login")
+    }
+
     /// Loads the tweet's page and returns the parents and replies X's own JS fetched for it.
     func thread(statusURL: URL) async throws -> (parents: [Post], replies: [Post]) {
         await lock.acquire()
@@ -147,13 +251,11 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         try Task.checkCancellation()
 
         let id = statusURL.lastPathComponent
-        let currentHost = webView.url?.host?.lowercased() ?? ""
         let currentPath = webView.url?.path ?? ""
-        let onX = currentHost.hasSuffix("x.com") && !currentPath.lowercased().contains("/login")
 
         // Fast path: when x.com is already booted in the hidden webview, drive its client-side
         // router via pushState + popstate so TweetDetail fires without reloading the whole SPA.
-        if onX && currentPath != statusURL.path {
+        if isOnX && currentPath != statusURL.path {
             let spaPath = statusURL.path
             let spaResult = await waitForDetail(focalID: id, timeout: 2.2) {
                 self.webView.evaluateJavaScript(
@@ -179,6 +281,88 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
     func replies(statusURL: URL) async throws -> [Post] {
         try await thread(statusURL: statusURL).replies
+    }
+
+    /// Searches Twitter using X's own SearchTimeline GraphQL via the hidden webview.
+    func search(query: String, tab: SearchTab) async throws -> (posts: [Post], users: [UserProfile]) {
+        await lock.acquire()
+        defer { lock.release() }
+        try Task.checkCancellation()
+        attach()
+        await XSession.ensureCookies()
+        try Task.checkCancellation()
+
+        var comps = URLComponents(string: "https://x.com/search")!
+        var items = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "src", value: "typed_query"),
+        ]
+        switch tab {
+        case .top: break
+        case .latest: items.append(URLQueryItem(name: "f", value: "live"))
+        case .people: items.append(URLQueryItem(name: "f", value: "user"))
+        }
+        comps.queryItems = items
+        guard let url = comps.url else { throw XError.badResponse }
+        let spaTarget = url.path + (url.query.map { "?\($0)" } ?? "")
+        let currentFull = (webView.url?.path ?? "") + (webView.url?.query.map { "?\($0)" } ?? "")
+
+        if isOnX && currentFull != spaTarget {
+            let spaResult = await waitForSearch(timeout: 2.4) {
+                self.webView.evaluateJavaScript(
+                    "history.pushState(null, '', \(Self.jsString(spaTarget))); window.dispatchEvent(new PopStateEvent('popstate'));",
+                    completionHandler: nil
+                )
+            }
+            if let spaResult { return spaResult }
+            try Task.checkCancellation()
+        }
+
+        let loadResult = await waitForSearch(timeout: 14.0) {
+            self.webView.load(URLRequest(url: url))
+        }
+        try Task.checkCancellation()
+        if let loadResult { return loadResult }
+        if (webView.url?.path.lowercased() ?? "").contains("/login") {
+            throw XError.notLoggedIn
+        }
+        throw XError.timeout
+    }
+
+    /// Loads a Twitter user's profile info and recent posts via the hidden webview.
+    func userProfileAndTweets(handle: String) async throws -> (profile: UserProfile?, posts: [Post]) {
+        await lock.acquire()
+        defer { lock.release() }
+        try Task.checkCancellation()
+        attach()
+        await XSession.ensureCookies()
+        try Task.checkCancellation()
+
+        var clean = handle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("@") { clean.removeFirst() }
+        guard !clean.isEmpty, let url = URL(string: "https://x.com/\(clean)") else { throw XError.badResponse }
+        let spaPath = url.path
+
+        if isOnX && (webView.url?.path.lowercased() ?? "") != spaPath.lowercased() {
+            let spaResult = await waitForProfile(timeout: 2.4) {
+                self.webView.evaluateJavaScript(
+                    "history.pushState(null, '', \(Self.jsString(spaPath))); window.dispatchEvent(new PopStateEvent('popstate'));",
+                    completionHandler: nil
+                )
+            }
+            if let spaResult { return spaResult }
+            try Task.checkCancellation()
+        }
+
+        let loadResult = await waitForProfile(timeout: 14.0) {
+            self.webView.load(URLRequest(url: url))
+        }
+        try Task.checkCancellation()
+        if let loadResult { return loadResult }
+        if (webView.url?.path.lowercased() ?? "").contains("/login") {
+            throw XError.notLoggedIn
+        }
+        throw XError.timeout
     }
 
     private static func jsString(_ s: String) -> String {
