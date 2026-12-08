@@ -247,6 +247,18 @@ actor BlueskyClient {
         return r.actors.map(BlueskyClient.mapActor)
     }
 
+    func searchActorsTypeahead(query: String) async throws -> [UserProfile] {
+        var clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("@") { clean.removeFirst() }
+        guard !clean.isEmpty else { return [] }
+        let data = try await get("app.bsky.actor.searchActorsTypeahead", [
+            URLQueryItem(name: "q", value: clean),
+            URLQueryItem(name: "limit", value: "8"),
+        ])
+        let r = try JSONDecoder().decode(BskyActorsResponse.self, from: data)
+        return r.actors.map(BlueskyClient.mapActor)
+    }
+
     func profile(actor: String) async throws -> UserProfile {
         var clean = actor.trimmingCharacters(in: .whitespacesAndNewlines)
         if clean.hasPrefix("@") { clean.removeFirst() }

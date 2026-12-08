@@ -28,6 +28,7 @@ struct SearchView: View {
     var body: some View {
         let posts = store.states["search"]?.posts ?? []
         let hasActiveQuery = !store.searchQuery.isEmpty && (store.searching || store.searchLoadedOnce || !posts.isEmpty || !store.searchUsers.isEmpty || store.searchError != nil)
+        let isTypingNewQuery = !trimmedQuery.isEmpty && (!hasActiveQuery || store.searchQuery.caseInsensitiveCompare(trimmedQuery) != .orderedSame)
 
         NavigationStack(path: $path) {
             ScrollViewReader { proxy in
@@ -35,17 +36,11 @@ struct SearchView: View {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         Color.clear.frame(height: 0).id("search-top")
 
-                        if hasActiveQuery {
+                        if isTypingNewQuery {
+                            suggestionsSection
+                        } else if hasActiveQuery {
                             controlsBar
                             Divider()
-                        }
-
-                        if let handle = handleCandidate, (!hasActiveQuery || store.searchQuery.caseInsensitiveCompare(trimmedQuery) != .orderedSame) {
-                            quickHandleJump(handle)
-                            Divider()
-                        }
-
-                        if hasActiveQuery {
                             resultsSection(posts: posts)
                         } else {
                             idleSection
@@ -71,9 +66,12 @@ struct SearchView: View {
                 store.search(query)
             }
             .onChange(of: query) { newValue in
-                if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
                     store.clearSearchResults()
                     store.searchQuery = ""
+                } else {
+                    store.suggest(trimmed)
                 }
             }
             .navigationDestination(for: PostRoute.self) {
@@ -85,8 +83,8 @@ struct SearchView: View {
         }
         .environment(\.openPost, { path.append($0) })
         .environment(\.mediaActive, nav.tab == 1 && !nav.hideBars)
-        .task(id: posts.count + store.searchUsers.count) {
-            let urls = store.searchUsers.prefix(25).compactMap(\.avatarURL)
+        .task(id: posts.count + store.searchUsers.count + store.searchSuggestions.count) {
+            let urls = (store.searchUsers + store.searchSuggestions).prefix(30).compactMap(\.avatarURL)
                 + posts.prefix(40).flatMap { p in
                     [p.avatarURL].compactMap { $0 } + p.images + p.videos.compactMap(\.poster)
                 }
@@ -94,6 +92,46 @@ struct SearchView: View {
         }
         .onChange(of: path.count) { count in if nav.tab == 1 { nav.hideBars = count > 0 } }
         .onChange(of: nav.tab) { t in if t == 1 { nav.hideBars = !path.isEmpty } }
+    }
+
+    // MARK: Live typing suggestions
+
+    @ViewBuilder
+    private var suggestionsSection: some View {
+        Button {
+            store.search(trimmedQuery)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "magnifyingglass")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(theme.accent)
+                    .frame(width: 36, height: 36)
+                    .background(theme.accent.opacity(0.14), in: Circle())
+                Text("Search for \"\(trimmedQuery)\"")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        Divider()
+
+        if !store.searchSuggestions.isEmpty {
+            ForEach(store.searchSuggestions) { u in
+                userRow(u)
+                Divider()
+            }
+        }
+
+        if let handle = handleCandidate {
+            quickHandleJump(handle)
+        }
     }
 
     // MARK: Controls (Top / Latest / People + Network scope)

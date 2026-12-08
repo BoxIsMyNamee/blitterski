@@ -113,6 +113,7 @@ final class FeedStore: ObservableObject {
     @Published var searchError: String?
     @Published var searching = false
     @Published var searchUsers: [UserProfile] = []
+    @Published var searchSuggestions: [UserProfile] = []
     @Published var searchQuery = ""
     @Published var searchTab: SearchTab = .top
     @Published var searchScope: SearchScope = .all
@@ -123,6 +124,7 @@ final class FeedStore: ObservableObject {
     @Published private(set) var profiles: [String: UserProfile] = [:]
 
     private var searchTask: Task<Void, Never>?
+    private var suggestTask: Task<Void, Never>?
 
     let x = XWebSource()
     let xActions = XActionRunner()
@@ -362,11 +364,68 @@ final class FeedStore: ObservableObject {
     func clearSearchResults() {
         searchTask?.cancel()
         searchTask = nil
+        suggestTask?.cancel()
+        suggestTask = nil
         searching = false
         searchError = nil
         searchLoadedOnce = false
         searchUsers = []
+        searchSuggestions = []
         states["search"] = State()
+    }
+
+    /// Live autocomplete suggestions as the user types: instant matches from loaded feeds/profiles,
+    /// enriched ~200ms later by Bluesky's fast typeahead API.
+    func suggest(_ raw: String) {
+        suggestTask?.cancel()
+        var q = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if q.hasPrefix("@") { q.removeFirst() }
+        guard q.count >= 2 else {
+            searchSuggestions = []
+            return
+        }
+        let lower = q.lowercased()
+
+        // 1. Instant local matches from cached profiles and authors across loaded feeds.
+        var local: [UserProfile] = []
+        var seen = Set<String>()
+        for u in profiles.values {
+            if u.handle.lowercased().contains(lower) || u.name.lowercased().contains(lower) {
+                if seen.insert("\(u.network.rawValue):\(u.handle.lowercased())").inserted {
+                    local.append(u)
+                }
+            }
+        }
+        for s in states.values {
+            for p in s.posts {
+                let h = p.authorHandle.lowercased()
+                let n = p.authorName.lowercased()
+                guard h.contains(lower) || n.contains(lower) else { continue }
+                let key = "\(p.network.rawValue):\(h)"
+                if seen.insert(key).inserted {
+                    local.append(UserProfile(
+                        id: "\(p.network.rawValue):\(h)",
+                        network: p.network,
+                        handle: p.authorHandle,
+                        name: p.authorName,
+                        avatarURL: p.avatarURL
+                    ))
+                }
+            }
+        }
+        let rankedLocal = Array(Self.rankUsers(local, query: q).prefix(8))
+        searchSuggestions = rankedLocal
+
+        // 2. Debounced live Bluesky typeahead.
+        guard bskyHandle != nil else { return }
+        suggestTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 220_000_000)
+            guard let self, !Task.isCancelled else { return }
+            guard let remote = try? await self.bsky.searchActorsTypeahead(query: q), !Task.isCancelled else { return }
+            for u in remote { self.profiles[u.id] = u }
+            let merged = Self.rankUsers(Self.uniqueUsers(remote + rankedLocal), query: q)
+            self.searchSuggestions = Array(merged.prefix(8))
+        }
     }
 
     func search(_ q: String, tab: SearchTab? = nil, scope: SearchScope? = nil) {

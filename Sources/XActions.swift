@@ -89,7 +89,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             if let u = XTimelineParser.parseUserByScreenName(Data(body.utf8)) {
                 capturedProfile = u
             }
-        } else if url.contains("/UserTweets") || url.contains("/UserHighlights") {
+        } else if url.contains("/UserTweets") {
             handleUserTweets(body: body)
         }
     }
@@ -124,6 +124,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private func handleUserTweets(body: String) {
         guard profileCont != nil, body.contains("instructions") else { return }
         let posts = XTimelineParser.parseUserTweets(Data(body.utf8))
+        guard !posts.isEmpty else { return }
         finishProfile((capturedProfile, posts))
     }
 

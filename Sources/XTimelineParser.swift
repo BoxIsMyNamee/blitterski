@@ -164,7 +164,8 @@ enum XTimelineParser {
         let instructions =
             (dig(root, ["data", "user", "result", "timeline_v2", "timeline", "instructions"]) as? [[String: Any]])
             ?? (dig(root, ["data", "user", "result", "timeline", "timeline", "instructions"]) as? [[String: Any]])
-            ?? []
+            ?? (dig(root, ["data", "user", "result", "timeline", "instructions"]) as? [[String: Any]])
+            ?? findInstructions(in: root)
         var posts: [Post] = []
         var seen = Set<String>()
 
@@ -200,6 +201,16 @@ enum XTimelineParser {
         return posts
     }
 
+    private static func findInstructions(in obj: Any) -> [[String: Any]] {
+        guard let dict = obj as? [String: Any] else { return [] }
+        if let ins = dict["instructions"] as? [[String: Any]], !ins.isEmpty { return ins }
+        for v in dict.values {
+            let found = findInstructions(in: v)
+            if !found.isEmpty { return found }
+        }
+        return []
+    }
+
     /// Parses a UserByScreenName GraphQL response into a `UserProfile`.
     static func parseUserByScreenName(_ data: Data) -> UserProfile? {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -214,10 +225,13 @@ enum XTimelineParser {
         guard !handle.isEmpty else { return nil }
         let name = (dig(u, ["core", "name"]) as? String) ?? (legacy["name"] as? String) ?? handle
         let rawAvatar = (dig(u, ["avatar", "image_url"]) as? String) ?? (legacy["profile_image_url_https"] as? String)
-        let avatar = rawAvatar?.replacingOccurrences(of: "_normal.", with: "_bigger.")
-        let bio = decodeEntities((legacy["description"] as? String) ?? "")
+        let avatar = rawAvatar?.replacingOccurrences(of: "_normal.", with: "_400x400.")
+        let rawBio = (dig(u, ["profile_bio", "description"]) as? String) ?? (legacy["description"] as? String) ?? ""
+        let bio = decodeEntities(rawBio)
         let id = (u["rest_id"] as? String) ?? handle.lowercased()
-        let banner = (legacy["profile_banner_url"] as? String).flatMap(URL.init(string:))
+        let banner = ((legacy["profile_banner_url"] as? String) ?? (dig(u, ["banner", "image_url"]) as? String))
+            .flatMap(URL.init(string:))
+        let followers = (legacy["followers_count"] as? Int) ?? (legacy["normal_followers_count"] as? Int)
         return UserProfile(
             id: "x:\(id)",
             network: .x,
@@ -225,7 +239,7 @@ enum XTimelineParser {
             name: name,
             avatarURL: avatar.flatMap(URL.init(string:)),
             bio: bio,
-            followersCount: legacy["followers_count"] as? Int,
+            followersCount: followers,
             followingCount: legacy["friends_count"] as? Int,
             postsCount: legacy["statuses_count"] as? Int,
             bannerURL: banner,
