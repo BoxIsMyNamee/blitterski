@@ -4,7 +4,7 @@ import AVKit
 import Combine
 import UIKit
 
-/// Global mute & subtitle preferences. Both persist across videos and app launches.
+/// Global mute, volume & subtitle preferences. All persist across videos and app launches.
 final class VideoPrefs: ObservableObject {
     static let shared = VideoPrefs()
 
@@ -15,16 +15,61 @@ final class VideoPrefs: ObservableObject {
         }
     }
 
+    @Published var volume: Float {
+        didSet {
+            UserDefaults.standard.set(volume, forKey: "video.volume")
+            if volume > 0.01 {
+                lastNonZeroVolume = volume
+                UserDefaults.standard.set(volume, forKey: "video.lastVolume")
+            }
+        }
+    }
+
     @Published var captionsEnabled: Bool {
         didSet {
             UserDefaults.standard.set(captionsEnabled, forKey: "video.captions")
         }
     }
 
+    private var lastNonZeroVolume: Float
+
+    var speakerIcon: String {
+        if muted || volume <= 0.01 { return "speaker.slash.fill" }
+        if volume < 0.35 { return "speaker.wave.1.fill" }
+        if volume < 0.72 { return "speaker.wave.2.fill" }
+        return "speaker.wave.3.fill"
+    }
+
     init() {
-        muted = UserDefaults.standard.object(forKey: "video.muted") as? Bool ?? true
-        captionsEnabled = UserDefaults.standard.object(forKey: "video.captions") as? Bool ?? false
+        let savedMuted = UserDefaults.standard.object(forKey: "video.muted") as? Bool ?? true
+        let savedVol = UserDefaults.standard.object(forKey: "video.volume") as? Float ?? 1.0
+        let savedLast = UserDefaults.standard.object(forKey: "video.lastVolume") as? Float ?? max(savedVol, 0.5)
+        self.muted = savedMuted
+        self.volume = min(max(savedVol, 0), 1)
+        self.lastNonZeroVolume = min(max(savedLast, 0.1), 1)
+        self.captionsEnabled = UserDefaults.standard.object(forKey: "video.captions") as? Bool ?? false
         applySession()
+    }
+
+    func setVolume(_ v: Float) {
+        let clamped = min(max(v, 0), 1)
+        volume = clamped
+        if clamped <= 0.01 {
+            if !muted { muted = true }
+        } else {
+            if muted { muted = false }
+        }
+    }
+
+    func toggleMute() {
+        if muted {
+            if volume <= 0.01 {
+                volume = max(lastNonZeroVolume, 0.25)
+            }
+            muted = false
+        } else {
+            muted = true
+        }
     }
 
     func applySession(forPiP: Bool = false) {
@@ -147,10 +192,16 @@ final class VideoPlayerModel: ObservableObject {
 
         player.actionAtItemEnd = .none
         player.isMuted = VideoPrefs.shared.muted
+        player.volume = VideoPrefs.shared.volume
 
         VideoPrefs.shared.$muted
             .receive(on: DispatchQueue.main)
             .sink { [weak self] m in self?.player.isMuted = m }
+            .store(in: &bag)
+
+        VideoPrefs.shared.$volume
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] v in self?.player.volume = v }
             .store(in: &bag)
 
         player.publisher(for: \.timeControlStatus)
@@ -209,6 +260,7 @@ final class VideoPlayerModel: ObservableObject {
             VideoPrefs.shared.applySession()
         }
         player.isMuted = VideoPrefs.shared.muted
+        player.volume = VideoPrefs.shared.volume
         if isHLS {
             player.play()
         } else {
@@ -443,17 +495,145 @@ struct PlayerLayerView: UIViewRepresentable {
 struct MuteButton: View {
     @ObservedObject private var prefs = VideoPrefs.shared
     var size: CGFloat = 32
+    var onInteract: (() -> Void)? = nil
+
+    @State private var showSlider = false
+    @State private var dragging = false
+    @State private var hideTask: Task<Void, Never>?
 
     var body: some View {
-        Button { prefs.muted.toggle() } label: {
-            Image(systemName: prefs.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+        Button {
+            let wasMuted = prefs.muted
+            prefs.toggleMute()
+            onInteract?()
+            if wasMuted {
+                openSlider()
+            } else {
+                closeSlider()
+            }
+        } label: {
+            Image(systemName: prefs.speakerIcon)
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(.white)
                 .frame(width: size, height: size)
                 .background(Color.black.opacity(0.6), in: Circle())
         }
         .buttonStyle(.plain)
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.35).onEnded { _ in
+                if prefs.muted { prefs.toggleMute() }
+                onInteract?()
+                openSlider()
+            }
+        )
+        .overlay(alignment: .bottom) {
+            if showSlider {
+                VerticalVolumeSlider(
+                    volume: prefs.muted ? 0 : prefs.volume,
+                    onEditingChanged: { editing in
+                        dragging = editing
+                        onInteract?()
+                        if editing {
+                            hideTask?.cancel()
+                        } else {
+                            scheduleHide()
+                        }
+                    },
+                    onChange: { v in
+                        prefs.setVolume(v)
+                        onInteract?()
+                    }
+                )
+                .offset(y: -(size + 8))
+                .transition(.scale(scale: 0.85, anchor: .bottom).combined(with: .opacity))
+            }
+        }
+        .onDisappear {
+            hideTask?.cancel()
+            showSlider = false
+        }
         .accessibilityLabel(prefs.muted ? "Unmute" : "Mute")
+    }
+
+    private func openSlider() {
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+            showSlider = true
+        }
+        scheduleHide()
+    }
+
+    private func closeSlider() {
+        hideTask?.cancel()
+        withAnimation(.easeOut(duration: 0.16)) {
+            showSlider = false
+        }
+    }
+
+    private func scheduleHide() {
+        hideTask?.cancel()
+        hideTask = Task {
+            try? await Task.sleep(nanoseconds: 3_200_000_000)
+            guard !Task.isCancelled, !dragging else { return }
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.2)) { showSlider = false }
+            }
+        }
+    }
+}
+
+private struct VerticalVolumeSlider: View {
+    let volume: Float
+    let onEditingChanged: (Bool) -> Void
+    let onChange: (Float) -> Void
+
+    @State private var isDragging = false
+
+    private let trackHeight: CGFloat = 92
+
+    var body: some View {
+        VStack(spacing: 5) {
+            Text("\(Int((volume * 100).rounded()))%")
+                .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.9))
+
+            GeometryReader { geo in
+                let h = max(geo.size.height, 1)
+                let fillH = h * CGFloat(min(max(volume, 0), 1))
+
+                ZStack(alignment: .bottom) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.28))
+                        .frame(width: 6)
+                    Capsule()
+                        .fill(Color.white)
+                        .frame(width: 6, height: fillH)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { v in
+                            if !isDragging {
+                                isDragging = true
+                                onEditingChanged(true)
+                            }
+                            let frac = 1.0 - Float(v.location.y / h)
+                            onChange(min(max(frac, 0), 1))
+                        }
+                        .onEnded { v in
+                            let frac = 1.0 - Float(v.location.y / h)
+                            onChange(min(max(frac, 0), 1))
+                            isDragging = false
+                            onEditingChanged(false)
+                        }
+                )
+            }
+            .frame(width: 26, height: trackHeight)
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 4)
+        .background(Color.black.opacity(0.75), in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.15), lineWidth: 0.5))
     }
 }
 
@@ -1009,7 +1189,7 @@ struct VideoViewer: View {
                     Spacer()
 
                     CaptionsButton(video: video, size: 34)
-                    MuteButton(size: 34)
+                    MuteButton(size: 34) { scheduleHide() }
                 }
             }
         }
