@@ -118,7 +118,9 @@ struct RootView: View {
     }
 
     @ViewBuilder private var content: some View {
-        #if compiler(>=6.2) && !targetEnvironment(macCatalyst)
+        #if targetEnvironment(macCatalyst)
+        MacDesktopRoot()
+        #elseif compiler(>=6.2)
         if #available(iOS 26.1, *) {
             NativeRoot().onAppear { nav.bottomInset = 0 }
         } else {
@@ -246,7 +248,11 @@ struct HomeView: View {
     var body: some View {
         NavigationStack(path: $path) {
             VStack(spacing: 0) {
+                #if targetEnvironment(macCatalyst)
+                MacFeedTabBar()
+                #else
                 header
+                #endif
                 if config.shown.isEmpty {
                     Spacer()
                     Text("No feeds selected.\nChoose some in Settings > Choose feeds.")

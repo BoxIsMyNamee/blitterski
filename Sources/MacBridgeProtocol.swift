@@ -12,4 +12,6 @@ public protocol MacBridgePlugin: NSObjectProtocol {
     )
     func performHaptic()
     func configureWindows()
+    func pickZipAndInstallUpdate(completion: @escaping (String?) -> Void)
+    func installUpdateFromZip(atPath zipPath: String, completion: @escaping (String?) -> Void)
 }

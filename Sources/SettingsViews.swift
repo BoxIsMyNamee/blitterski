@@ -72,6 +72,9 @@ struct SettingsView: View {
                         }
                     }
                 }
+                #if targetEnvironment(macCatalyst)
+                MacUpdatesSection()
+                #endif
                 Section("About") {
                     Text("Personal client. Not affiliated with or endorsed by Twitter/X or Bluesky.")
                         .font(.footnote).foregroundStyle(.secondary)

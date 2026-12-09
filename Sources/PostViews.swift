@@ -324,6 +324,9 @@ private struct SingleFeedImage: View {
         Color.clear
             .frame(maxWidth: .infinity)
             .aspectRatio(displayRatio, contentMode: .fit)
+            #if targetEnvironment(macCatalyst)
+            .frame(maxHeight: 500)
+            #endif
             .overlay(
                 CachedImage(url: url, fill: true) { size in
                     if knownRatio == nil, size.height > 0 {

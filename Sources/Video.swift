@@ -929,6 +929,9 @@ struct InlineVideo: View {
         Color.black
             .frame(maxWidth: .infinity)
             .aspectRatio(displayRatio, contentMode: .fit)
+            #if targetEnvironment(macCatalyst)
+            .frame(maxHeight: 500)
+            #endif
             .background(
                 InlineVisibilityProbe(
                     token: token,
