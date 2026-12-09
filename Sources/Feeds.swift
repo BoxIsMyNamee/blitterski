@@ -175,37 +175,45 @@ final class FeedStore: ObservableObject {
 
     func refresh(_ feed: FeedDef) async {
         guard !state(for: feed).loading else { return }
-        // Show the last session's posts immediately while the network catches up.
-        if state(for: feed).posts.isEmpty, let cached = Self.readCache(feed) {
-            update(feed) { $0.posts = cached }
-            registerQuotes(cached)
-        }
-        update(feed) { $0.loading = true; $0.error = nil }
-        var attempt = 0
-        while true {
-            do {
-                let r = try await fetchPage(feed, more: false, cursor: nil)
-                let posts = Self.order(Self.unique(r.posts), feed)
-                update(feed) {
-                    $0.posts = posts
-                    $0.bskyCursor = r.cursor
-                    $0.canLoadMore = true
-                    $0.retryAfter = .distantPast
-                    $0.loadedOnce = true
-                    $0.lastRefresh = Date()
-                    $0.loading = false
+        // Run inside an unstructured Task so SwiftUI cancelling .refreshable or .task(id:)
+        // mid-fetch (e.g. switching tabs or releasing pull-to-refresh) never aborts an in-flight load.
+        let job = Task { @MainActor in
+            // Show the last session's posts immediately while the network catches up.
+            if state(for: feed).posts.isEmpty, let cached = Self.readCache(feed) {
+                update(feed) { $0.posts = cached }
+                registerQuotes(cached)
+            }
+            update(feed) { $0.loading = true; $0.error = nil }
+            var attempt = 0
+            while true {
+                do {
+                    let r = try await fetchPage(feed, more: false, cursor: nil)
+                    let posts = Self.order(Self.unique(r.posts), feed)
+                    update(feed) {
+                        $0.posts = posts
+                        $0.bskyCursor = r.cursor
+                        $0.canLoadMore = true
+                        $0.retryAfter = .distantPast
+                        $0.loadedOnce = true
+                        $0.lastRefresh = Date()
+                        $0.loading = false
+                    }
+                    Self.writeCache(feed, posts)
+                    registerQuotes(posts)
+                    break
+                } catch is CancellationError {
+                    update(feed) { $0.loading = false }
+                    break
+                } catch {
+                    attempt += 1
+                    // X occasionally needs a second go (page was still loading, response missed).
+                    if attempt < 2, case XError.timeout = error { continue }
+                    update(feed) { $0.error = error.localizedDescription; $0.loadedOnce = true; $0.loading = false }
+                    break
                 }
-                Self.writeCache(feed, posts)
-                registerQuotes(posts)
-                break
-            } catch {
-                attempt += 1
-                // X occasionally needs a second go (page was still loading, response missed).
-                if attempt < 2, case XError.timeout = error { continue }
-                update(feed) { $0.error = error.localizedDescription; $0.loadedOnce = true; $0.loading = false }
-                break
             }
         }
+        await job.value
     }
 
     /// Quoted posts become real, openable posts (kept in their own hidden list so likes and replies work on them).
