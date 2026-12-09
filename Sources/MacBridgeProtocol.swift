@@ -8,8 +8,13 @@ public protocol MacBridgePlugin: NSObjectProtocol {
     func start(
         onChange: @escaping (Double) -> Void,
         onEnd: @escaping (Bool) -> Void,
-        onDiscreteSwipe: @escaping () -> Bool
+        onDiscreteSwipe: @escaping () -> Bool,
+        onCushionScroll: @escaping (Double) -> Bool,
+        onNavigateBack: @escaping () -> Bool,
+        onMediaDismiss: @escaping () -> Bool,
+        onMediaNavigate: @escaping (Int) -> Bool
     )
+    func setMediaOpen(_ open: Bool)
     func performHaptic()
     func configureWindows()
     func pickZipAndInstallUpdate(completion: @escaping (String?) -> Void)

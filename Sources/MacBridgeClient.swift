@@ -3,8 +3,8 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// Loads `MacBridge.bundle` on macOS and routes 3-finger trackpad swipes to whichever
-/// `SwipeRow` the pointer is currently hovering over, plus bridges window setup & self-updates.
+/// Loads `MacBridge.bundle` on macOS and routes 3-finger trackpad swipes, cushion scrolling,
+/// media keyboard/gesture controls, window setup, and in-place `.zip` updates.
 @MainActor
 final class MacSwipeBus {
     static let shared = MacSwipeBus()
@@ -20,6 +20,10 @@ final class MacSwipeBus {
     private var handlers: [UUID: RowHandler] = [:]
     private var hoveredID: UUID?
     private var gestureID: UUID?
+    private var cushionHoverCount = 0
+
+    private var mediaDismissHandler: (() -> Void)?
+    private var mediaNavigateHandler: ((Int) -> Void)?
 
     func start() {
         guard !started else { return }
@@ -56,13 +60,62 @@ final class MacSwipeBus {
                     return MainActor.assumeIsolated { self.handleDiscreteSwipe() }
                 }
                 return false
+            },
+            onCushionScroll: { [weak self] deltaY in
+                guard let self else { return false }
+                if Thread.isMainThread {
+                    return MainActor.assumeIsolated { self.handleCushionScroll(CGFloat(deltaY)) }
+                }
+                return false
+            },
+            onNavigateBack: { [weak self] in
+                guard let self else { return false }
+                if Thread.isMainThread {
+                    return MainActor.assumeIsolated { self.handleNavigateBack() }
+                }
+                return false
+            },
+            onMediaDismiss: { [weak self] in
+                guard let self else { return false }
+                if Thread.isMainThread {
+                    return MainActor.assumeIsolated { self.handleMediaDismiss() }
+                }
+                return false
+            },
+            onMediaNavigate: { [weak self] step in
+                guard let self else { return false }
+                if Thread.isMainThread {
+                    return MainActor.assumeIsolated { self.handleMediaNavigate(step) }
+                }
+                return false
             }
         )
         instance.configureWindows()
+        instance.setMediaOpen(mediaDismissHandler != nil)
     }
 
     func performHaptic() {
         plugin?.performHaptic()
+    }
+
+    func setPointerInCushion(_ inside: Bool) {
+        if inside {
+            cushionHoverCount += 1
+        } else {
+            cushionHoverCount = max(0, cushionHoverCount - 1)
+        }
+    }
+
+    func setMediaOverlay(dismiss: @escaping () -> Void, navigate: ((Int) -> Void)? = nil) {
+        mediaDismissHandler = dismiss
+        mediaNavigateHandler = navigate
+        plugin?.setMediaOpen(true)
+    }
+
+    func clearMediaOverlay() {
+        mediaDismissHandler = nil
+        mediaNavigateHandler = nil
+        plugin?.setMediaOpen(false)
     }
 
     func pickZipAndInstallUpdate(completion: @escaping (String?) -> Void) {
@@ -128,6 +181,60 @@ final class MacSwipeBus {
         guard let id = hoveredID, let h = handlers[id] else { return false }
         h.onDiscreteSwipe()
         return true
+    }
+
+    private func handleMediaDismiss() -> Bool {
+        guard let dismiss = mediaDismissHandler else { return false }
+        dismiss()
+        return true
+    }
+
+    private func handleMediaNavigate(_ step: Int) -> Bool {
+        guard let navigate = mediaNavigateHandler else { return false }
+        navigate(step)
+        return true
+    }
+
+    private func handleNavigateBack() -> Bool {
+        guard cushionHoverCount > 0 else { return false }
+        NotificationCenter.default.post(name: .macNavigateBack, object: nil)
+        return true
+    }
+
+    private func handleCushionScroll(_ deltaY: CGFloat) -> Bool {
+        guard cushionHoverCount > 0 else { return false }
+        guard let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .compactMap({ $0.keyWindow ?? $0.windows.first })
+            .first else { return false }
+        guard let sv = findActiveVerticalScrollView(in: window) else { return false }
+
+        let inset = sv.adjustedContentInset
+        let minY = -inset.top
+        let maxY = max(minY, sv.contentSize.height - sv.bounds.height + inset.bottom)
+        let nextY = min(max(sv.contentOffset.y - deltaY, minY), maxY)
+        sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: nextY), animated: false)
+        return true
+    }
+
+    private func findActiveVerticalScrollView(in root: UIView) -> UIScrollView? {
+        var candidates: [(UIScrollView, CGFloat)] = []
+        collectVerticalScrollViews(in: root, into: &candidates)
+        return candidates.max(by: { $0.1 < $1.1 })?.0
+    }
+
+    private func collectVerticalScrollViews(in view: UIView, into out: inout [(UIScrollView, CGFloat)]) {
+        guard !view.isHidden, view.alpha > 0.01 else { return }
+        if let sv = view as? UIScrollView,
+           sv.isScrollEnabled,
+           sv.bounds.width >= 260,
+           sv.bounds.height >= 200,
+           sv.contentSize.height > sv.bounds.height + 1 {
+            out.append((sv, sv.bounds.width * sv.bounds.height))
+        }
+        for sub in view.subviews {
+            collectVerticalScrollViews(in: sub, into: &out)
+        }
     }
 }
 

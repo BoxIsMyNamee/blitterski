@@ -88,6 +88,11 @@ struct SettingsView: View {
         }
         .environment(\.openPost, { path.append($0) })
         .environment(\.openProfile, { path.append($0) })
+        #if targetEnvironment(macCatalyst)
+        .onReceive(NotificationCenter.default.publisher(for: .macNavigateBack)) { _ in
+            if !path.isEmpty { path.removeLast() }
+        }
+        #endif
     }
 }
 
@@ -97,7 +102,7 @@ struct BookmarksView: View {
     @State private var isVisible = true
 
     var body: some View {
-        ScrollView {
+        ScrollView(showsIndicators: false) {
             LazyVStack(spacing: 0) {
                 if store.bookmarks.isEmpty {
                     VStack(spacing: 8) {

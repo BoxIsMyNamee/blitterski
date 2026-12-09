@@ -31,7 +31,7 @@ struct PostDetailView: View {
     private func content(_ post: Post) -> some View {
         let parents = store.parents(for: post)
         let replies = store.replies(for: post)
-        return ScrollView {
+        return ScrollView(showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if !parents.isEmpty {
                     ForEach(parents) { p in

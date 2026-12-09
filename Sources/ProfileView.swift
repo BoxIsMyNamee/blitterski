@@ -23,7 +23,7 @@ struct ProfileView: View {
         let state = store.profileState(for: initialProfile)
         let filtered = filteredPosts(from: state.posts)
 
-        ScrollView {
+        ScrollView(showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: 0) {
                 header(profile)
                 tabBar

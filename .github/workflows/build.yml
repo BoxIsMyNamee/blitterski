@@ -57,6 +57,19 @@ jobs:
           VERSION="1.0.${{ github.run_number }}"
           xcodebuild \
             -project TwitterApp.xcodeproj \
+            -scheme MacBridge \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath build-mac \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM="" \
+            build 2>&1 | tee build-bridge.log || {
+              grep -E "error:" build-bridge.log | sort -u | head -15 | while read -r l; do echo "::error::$l"; done
+              exit 1
+            }
+          xcodebuild \
+            -project TwitterApp.xcodeproj \
             -scheme TwitterMac \
             -configuration Release \
             -destination 'generic/platform=macOS,variant=Mac Catalyst' \
@@ -73,7 +86,13 @@ jobs:
         run: |
           VERSION="1.0.${{ github.run_number }}"
           APP_PATH="build-mac/Build/Products/Release-maccatalyst/Blitterski.app"
+          BRIDGE_PATH="build-mac/Build/Products/Release/MacBridge.bundle"
           test -d "$APP_PATH"
+          test -d "$BRIDGE_PATH"
+          mkdir -p "$APP_PATH/Contents/PlugIns"
+          rm -rf "$APP_PATH/Contents/PlugIns/MacBridge.bundle"
+          cp -R "$BRIDGE_PATH" "$APP_PATH/Contents/PlugIns/MacBridge.bundle"
+          test -d "$APP_PATH/Contents/PlugIns/MacBridge.bundle"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP_PATH/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" "$APP_PATH/Contents/Info.plist"
           # Ad-hoc sign deeply so Apple Silicon Macs can launch without a paid Developer ID.

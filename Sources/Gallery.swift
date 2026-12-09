@@ -247,7 +247,8 @@ struct GalleryView: View {
                                     withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) { dragY = 0 }
                                 }
                             },
-                            onSave: { Task { await save() } })
+                            onSave: { Task { await save() } },
+                            onTapBackground: { close() })
                         .tag(i)
                     }
                 }
@@ -291,6 +292,23 @@ struct GalleryView: View {
             withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
                 expanded = true
             }
+            #if targetEnvironment(macCatalyst)
+            MacSwipeBus.shared.setMediaOverlay(
+                dismiss: { close() },
+                navigate: { step in
+                    guard urls.count > 1 else { return }
+                    let next = min(max(index + step, 0), urls.count - 1)
+                    if next != index {
+                        withAnimation(.easeInOut(duration: 0.18)) { index = next }
+                    }
+                }
+            )
+            #endif
+        }
+        .onDisappear {
+            #if targetEnvironment(macCatalyst)
+            MacSwipeBus.shared.clearMediaOverlay()
+            #endif
         }
     }
 
@@ -391,6 +409,7 @@ struct ZoomableImage: UIViewRepresentable {
     var onDrag: (CGFloat) -> Void = { _ in }
     var onDragEnd: (CGFloat, CGFloat) -> Void = { _, _ in }
     var onSave: () -> Void = {}
+    var onTapBackground: () -> Void = {}
 
     final class ZoomScrollView: UIScrollView {
         var onLayout: (() -> Void)?
@@ -423,6 +442,11 @@ struct ZoomableImage: UIViewRepresentable {
         let dbl = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTap(_:)))
         dbl.numberOfTapsRequired = 2
         sv.addGestureRecognizer(dbl)
+
+        let single = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.singleTap(_:)))
+        single.numberOfTapsRequired = 1
+        single.require(toFail: dbl)
+        sv.addGestureRecognizer(single)
 
         // Vertical pan to dismiss (only when not zoomed).
         let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pan(_:)))
@@ -483,6 +507,23 @@ struct ZoomableImage: UIViewRepresentable {
                 UIMenu(children: [UIAction(title: "Save to Photos", image: UIImage(systemName: "square.and.arrow.down")) { _ in
                     self?.parent?.onSave()
                 }])
+            }
+        }
+
+        @objc func singleTap(_ g: UITapGestureRecognizer) {
+            guard let sv = scroll, let iv = imageView, sv.zoomScale <= 1.01 else { return }
+            let pt = g.location(in: iv)
+            guard let img = iv.image, img.size.width > 0, img.size.height > 0 else {
+                parent?.onTapBackground()
+                return
+            }
+            let b = iv.bounds
+            let scale = min(b.width / img.size.width, b.height / img.size.height)
+            let fw = img.size.width * scale
+            let fh = img.size.height * scale
+            let fitted = CGRect(x: (b.width - fw) / 2, y: (b.height - fh) / 2, width: fw, height: fh)
+            if !fitted.contains(pt) {
+                parent?.onTapBackground()
             }
         }
 

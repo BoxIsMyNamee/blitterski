@@ -200,12 +200,12 @@ struct PostActions: View {
                 }
             } label: {
                 Image(systemName: "ellipsis")
-                    .frame(width: 28, height: 24)
+                    .frame(width: 28, height: 26)
                     .contentShape(Rectangle())
             }
             .tint(Color.secondary)
         }
-        .font(.footnote)
+        .font(.system(size: 16, weight: .semibold))
         .buttonStyle(.borderless)
         .modifier(AppleTranslationSheetModifier(isPresented: $showAppleTranslate, text: post.text))
     }
@@ -218,18 +218,21 @@ private struct ActionLabel: View {
     let color: Color
 
     var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon).frame(width: 18)
+        HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 20)
             let label = compact(count)
             if !label.isEmpty {
                 Text(label)
+                    .font(.subheadline.weight(.medium))
                     .monospacedDigit()
                     .lineLimit(1)
                     .fixedSize()
             }
         }
         .foregroundStyle(active ? color : Color.secondary)
-        .frame(minHeight: 24)
+        .frame(minHeight: 26)
         .contentShape(Rectangle())
     }
 }
@@ -325,7 +328,7 @@ private struct SingleFeedImage: View {
             .frame(maxWidth: .infinity)
             .aspectRatio(displayRatio, contentMode: .fit)
             #if targetEnvironment(macCatalyst)
-            .frame(maxHeight: 500)
+            .frame(maxHeight: 540)
             #endif
             .overlay(
                 CachedImage(url: url, fill: true) { size in
@@ -702,17 +705,51 @@ struct PostLinkPreview: View {
     let post: Post
     @State private var fetched: LinkPreview?
 
+    private static func needsEnrichment(_ p: LinkPreview) -> Bool {
+        if p.thumb == nil { return true }
+        let t = p.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if t.isEmpty || t == p.host.lowercased() || t == "www.\(p.host.lowercased())" || t == "youtube" || t == "youtube video" {
+            return true
+        }
+        return false
+    }
+
+    private static func merge(base: LinkPreview?, enriched: LinkPreview?) -> LinkPreview? {
+        guard let base else { return enriched }
+        guard let enriched else { return base }
+        let baseTitleLow = base.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let baseIsGeneric = baseTitleLow.isEmpty
+            || baseTitleLow == base.host.lowercased()
+            || baseTitleLow == "www.\(base.host.lowercased())"
+            || baseTitleLow == "youtube"
+            || baseTitleLow == "youtube video"
+        let title = (baseIsGeneric && !enriched.title.isEmpty) ? enriched.title : base.title
+        let desc = (base.description.isEmpty || base.description.lowercased() == "youtube video")
+            ? (enriched.description.isEmpty ? base.description : enriched.description)
+            : base.description
+        let thumb = base.thumb ?? enriched.thumb
+        return LinkPreview(url: base.url, title: title, description: desc, thumb: thumb)
+    }
+
     var body: some View {
-        let detected = post.linkPreview == nil ? LinkPreviewLoader.firstPreviewableURL(in: post.text) : nil
-        let validFetched = (fetched?.url == detected) ? fetched : nil
-        let preview = post.linkPreview ?? validFetched ?? detected.flatMap { LinkPreviewLoader.shared.cached($0) }
+        let base = post.linkPreview
+        let targetURL: URL? = {
+            if let base {
+                return Self.needsEnrichment(base) ? base.url : nil
+            }
+            return LinkPreviewLoader.firstPreviewableURL(in: post.text)
+        }()
+        let validFetched = (fetched?.url == targetURL) ? fetched : nil
+        let enriched = validFetched ?? targetURL.flatMap { LinkPreviewLoader.shared.cached($0) }
+        let preview = Self.merge(base: base, enriched: enriched)
+
         Group {
             if let preview {
                 LinkPreviewCard(preview: preview)
             }
         }
         .task(id: post.id) {
-            guard post.linkPreview == nil, let url = detected else {
+            guard let url = targetURL else {
                 if fetched != nil { fetched = nil }
                 return
             }

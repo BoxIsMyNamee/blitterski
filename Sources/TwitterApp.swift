@@ -5,6 +5,7 @@ extension Notification.Name {
     static let macCompose = Notification.Name("blitterski.mac.compose")
     static let macRefresh = Notification.Name("blitterski.mac.refresh")
     static let macSelectTab = Notification.Name("blitterski.mac.selectTab")
+    static let macNavigateBack = Notification.Name("blitterski.mac.navigateBack")
 }
 #endif
 
@@ -283,6 +284,11 @@ struct HomeView: View {
         .onChange(of: nav.scrollToTop) { _ in
             if nav.tab == 0 && !path.isEmpty { path = NavigationPath() }
         }
+        #if targetEnvironment(macCatalyst)
+        .onReceive(NotificationCenter.default.publisher(for: .macNavigateBack)) { _ in
+            if nav.tab == 0 && !path.isEmpty { path.removeLast() }
+        }
+        #endif
     }
 
     private func ensureSelection() {
@@ -320,7 +326,7 @@ struct FeedPage: View {
     var body: some View {
         let state = store.state(for: feed)
         ScrollViewReader { proxy in
-            ScrollView {
+            ScrollView(showsIndicators: false) {
                 LazyVStack(spacing: 0) {
                     Color.clear.frame(height: 0).id("feed-top")
                     if let e = state.error {

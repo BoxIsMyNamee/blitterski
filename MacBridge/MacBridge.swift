@@ -11,14 +11,24 @@ public final class MacBridge: NSObject, MacBridgePlugin {
     private var onChange: ((Double) -> Void)?
     private var onEnd: ((Bool) -> Void)?
     private var onDiscreteSwipe: (() -> Bool)?
+    private var onCushionScroll: ((Double) -> Bool)?
+    private var onNavigateBack: (() -> Bool)?
+    private var onMediaDismiss: (() -> Bool)?
+    private var onMediaNavigate: ((Int) -> Bool)?
+    private var mediaOpen = false
 
     // Continuous 3-finger trackpad touch tracking state.
     private var tracking = false
     private var active = false
     private var ignored = false
+    private var mediaDismissedThisGesture = false
     private var startX: CGFloat = 0
     private var startY: CGFloat = 0
     private var lastContinuousEnd: CFTimeInterval = 0
+
+    // 2-finger right-swipe back navigation state (in padding areas).
+    private var backScrollX: CGFloat = 0
+    private var backTriggered = false
 
     public required override init() {
         super.init()
@@ -27,36 +37,50 @@ public final class MacBridge: NSObject, MacBridgePlugin {
     public func start(
         onChange: @escaping (Double) -> Void,
         onEnd: @escaping (Bool) -> Void,
-        onDiscreteSwipe: @escaping () -> Bool
+        onDiscreteSwipe: @escaping () -> Bool,
+        onCushionScroll: @escaping (Double) -> Bool,
+        onNavigateBack: @escaping () -> Bool,
+        onMediaDismiss: @escaping () -> Bool,
+        onMediaNavigate: @escaping (Int) -> Bool
     ) {
         self.onChange = onChange
         self.onEnd = onEnd
         self.onDiscreteSwipe = onDiscreteSwipe
+        self.onCushionScroll = onCushionScroll
+        self.onNavigateBack = onNavigateBack
+        self.onMediaDismiss = onMediaDismiss
+        self.onMediaNavigate = onMediaNavigate
 
         enableTouchesOnAllWindows()
 
         let nc = NotificationCenter.default
-        observers.append(
-            nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
-                guard let self, let win = note.object as? NSWindow else { return }
-                self.enableTouches(on: win)
-                self.configureWindow(win)
-            }
-        )
-        observers.append(
-            nc.addObserver(forName: NSWindow.didBecomeMainNotification, object: nil, queue: .main) { [weak self] note in
-                guard let self, let win = note.object as? NSWindow else { return }
-                self.enableTouches(on: win)
-                self.configureWindow(win)
-            }
-        )
+        let names: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didBecomeMainNotification,
+            NSWindow.didResizeNotification,
+        ]
+        for name in names {
+            observers.append(
+                nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                    guard let self, let win = note.object as? NSWindow else { return }
+                    self.enableTouches(on: win)
+                    self.configureWindow(win)
+                }
+            )
+        }
 
         if monitor == nil {
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.gesture, .swipe]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.gesture, .beginGesture, .endGesture, .swipe, .scrollWheel, .keyDown]
+            ) { [weak self] event in
                 guard let self else { return event }
                 return self.handle(event)
             }
         }
+    }
+
+    public func setMediaOpen(_ open: Bool) {
+        mediaOpen = open
     }
 
     public func performHaptic() {
@@ -141,14 +165,12 @@ public final class MacBridge: NSObject, MacBridgePlugin {
                 return
             }
 
-            // Strip quarantine attribute so relaunch opens cleanly.
             let xattr = Process()
             xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
             xattr.arguments = ["-cr", newAppURL.path]
             try? xattr.run()
             xattr.waitUntilExit()
 
-            // Launch a detached helper that waits for this process to quit, swaps the .app, and relaunches it.
             let script = """
             PID="$1"
             SRC="$2"
@@ -196,11 +218,9 @@ public final class MacBridge: NSObject, MacBridgePlugin {
             options: [.skipsHiddenFiles]
         ) else { return nil }
 
-        // Direct match first.
         if let direct = items.first(where: { $0.pathExtension == "app" && fm.fileExists(atPath: $0.appendingPathComponent("Contents/MacOS").path) }) {
             return direct
         }
-        // Check one subdirectory deep (in case the zip wrapped a folder around the .app).
         for sub in items {
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: sub.path, isDirectory: &isDir), isDir.boolValue else { continue }
@@ -225,10 +245,17 @@ public final class MacBridge: NSObject, MacBridgePlugin {
 
     private func enableTouches(on window: NSWindow) {
         guard let cv = window.contentView else { return }
-        if !cv.allowedTouchTypes.contains(.indirect) {
-            cv.allowedTouchTypes.insert(.indirect)
+        enableTouchesRecursively(in: cv)
+    }
+
+    private func enableTouchesRecursively(in view: NSView) {
+        if !view.allowedTouchTypes.contains(.indirect) {
+            view.allowedTouchTypes.insert(.indirect)
         }
-        cv.wantsRestingTouches = false
+        view.wantsRestingTouches = false
+        for sub in view.subviews {
+            enableTouchesRecursively(in: sub)
+        }
     }
 
     private func configureWindow(_ window: NSWindow) {
@@ -241,27 +268,82 @@ public final class MacBridge: NSObject, MacBridgePlugin {
         let visible = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
         let maxW = (visible?.width ?? 1440) - 48
         let maxH = (visible?.height ?? 900) - 48
-        let target = NSSize(width: min(1240, maxW), height: min(860, maxH))
+        let target = NSSize(width: min(1280, maxW), height: min(880, maxH))
         window.setContentSize(target)
         window.center()
     }
 
-    // MARK: - 3-finger trackpad swipe handling
+    // MARK: - Trackpad, scroll wheel, and media key handling
 
     private func handle(_ event: NSEvent) -> NSEvent? {
         switch event.type {
-        case .gesture:
+        case .keyDown:
+            guard mediaOpen else { return event }
+            switch event.keyCode {
+            case 53: // Escape
+                if onMediaDismiss?() == true { return nil }
+            case 123: // Left arrow
+                if onMediaNavigate?(-1) == true { return nil }
+            case 124: // Right arrow
+                if onMediaNavigate?(1) == true { return nil }
+            default:
+                break
+            }
+            return event
+
+        case .scrollWheel:
+            guard !mediaOpen else { return event }
+            if event.phase == .began || event.phase == .mayBegin {
+                backScrollX = 0
+                backTriggered = false
+            }
+            let rawX = event.scrollingDeltaX
+            let rawY = event.scrollingDeltaY
+            if !backTriggered, event.phase == .changed, abs(rawX) > abs(rawY) * 1.25 {
+                backScrollX += rawX
+                if backScrollX > 44 {
+                    backTriggered = true
+                    if onNavigateBack?() == true {
+                        return nil
+                    }
+                }
+            }
+            if event.phase == .ended || event.phase == .cancelled {
+                backScrollX = 0
+                backTriggered = false
+            }
+            if abs(rawY) > 0.01 {
+                let delta = event.hasPreciseScrollingDeltas ? Double(rawY) : Double(rawY) * 16.0
+                if onCushionScroll?(delta) == true {
+                    return nil
+                }
+            }
+            return event
+
+        case .gesture, .beginGesture, .endGesture:
+            if let win = event.window {
+                enableTouches(on: win)
+            }
             handleGesture(event)
             return event
+
         case .swipe:
-            // Fallback when macOS System Settings turns a 3-finger horizontal swipe into a discrete .swipe event.
-            // In AppKit, deltaX > 0 is a leftward swipe.
+            if mediaOpen {
+                if CACurrentMediaTime() - lastContinuousEnd > 0.35,
+                   (event.deltaX != 0 || event.deltaY != 0),
+                   onMediaDismiss?() == true {
+                    lastContinuousEnd = CACurrentMediaTime()
+                    return nil
+                }
+                return event
+            }
             if CACurrentMediaTime() - lastContinuousEnd > 0.4, event.deltaX > 0 {
                 if onDiscreteSwipe?() == true {
                     return nil
                 }
             }
             return event
+
         default:
             return event
         }
@@ -277,6 +359,7 @@ public final class MacBridge: NSObject, MacBridgePlugin {
             tracking = false
             active = false
             ignored = false
+            mediaDismissedThisGesture = false
             return
         }
 
@@ -293,20 +376,31 @@ public final class MacBridge: NSObject, MacBridgePlugin {
             tracking = true
             active = false
             ignored = false
+            mediaDismissedThisGesture = false
             startX = avgX
             startY = avgY
             return
         }
 
-        if ignored { return }
-
         let dx = avgX - startX
         let dy = avgY - startY
+
+        // When viewing a photo or video, a 3-finger swipe in any direction dismisses it.
+        if mediaOpen {
+            if !mediaDismissedThisGesture && hypot(dx, dy) > 0.055 {
+                mediaDismissedThisGesture = true
+                lastContinuousEnd = CACurrentMediaTime()
+                _ = onMediaDismiss?()
+            }
+            return
+        }
+
+        if ignored { return }
 
         if !active {
             if dx < -0.015 && abs(dx) > abs(dy) * 1.25 {
                 active = true
-            } else if abs(dy) > 0.04 || dx > 0.04 {
+            } else if abs(dy) > 0.045 || dx > 0.045 {
                 ignored = true
                 return
             }

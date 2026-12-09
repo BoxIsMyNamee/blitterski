@@ -930,7 +930,7 @@ struct InlineVideo: View {
             .frame(maxWidth: .infinity)
             .aspectRatio(displayRatio, contentMode: .fit)
             #if targetEnvironment(macCatalyst)
-            .frame(maxHeight: 500)
+            .frame(maxHeight: 540)
             #endif
             .background(
                 InlineVisibilityProbe(
@@ -1194,6 +1194,28 @@ struct VideoViewer: View {
         min(Double(abs(dragY)) / 320.0, 1.0)
     }
 
+    private func isOutsideVideo(point: CGPoint, in container: CGSize) -> Bool {
+        guard container.width > 0, container.height > 0 else { return false }
+        let ratio: CGFloat
+        if let size = model.player.currentItem?.presentationSize, size.width > 0, size.height > 0 {
+            ratio = size.width / size.height
+        } else if let r = video.aspectRatio, r > 0 {
+            ratio = CGFloat(r)
+        } else {
+            ratio = 16.0 / 9.0
+        }
+        let containerRatio = container.width / container.height
+        let fitted: CGRect
+        if ratio > containerRatio {
+            let fh = container.width / ratio
+            fitted = CGRect(x: 0, y: (container.height - fh) / 2, width: container.width, height: fh)
+        } else {
+            let fw = container.height * ratio
+            fitted = CGRect(x: (container.width - fw) / 2, y: 0, width: fw, height: container.height)
+        }
+        return !fitted.contains(point)
+    }
+
     var body: some View {
         ZStack {
             Color.black
@@ -1226,7 +1248,15 @@ struct VideoViewer: View {
                 .position(x: cx, y: cy)
                 .offset(y: expanded ? dragY : 0)
                 .contentShape(Rectangle())
-                .onTapGesture { toggleControls() }
+                .gesture(
+                    SpatialTapGesture().onEnded { value in
+                        if expanded && isOutsideVideo(point: value.location, in: CGSize(width: w, height: h)) {
+                            close()
+                        } else {
+                            toggleControls()
+                        }
+                    }
+                )
                 .gesture(dismissDrag)
             }
             .ignoresSafeArea()
@@ -1288,8 +1318,14 @@ struct VideoViewer: View {
                 expanded = true
             }
             scheduleHide()
+            #if targetEnvironment(macCatalyst)
+            MacSwipeBus.shared.setMediaOverlay(dismiss: { close() })
+            #endif
         }
         .onDisappear {
+            #if targetEnvironment(macCatalyst)
+            MacSwipeBus.shared.clearMediaOverlay()
+            #endif
             hideTask?.cancel()
             model.player.preventsDisplaySleepDuringVideoPlayback = false
             if VideoCoordinator.shared.fullScreenURL == video.url {

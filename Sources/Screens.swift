@@ -32,7 +32,7 @@ struct SearchView: View {
 
         NavigationStack(path: $path) {
             ScrollViewReader { proxy in
-                ScrollView {
+                ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         Color.clear.frame(height: 0).id("search-top")
 
@@ -93,6 +93,11 @@ struct SearchView: View {
         }
         .onChange(of: path.count) { count in if nav.tab == 1 { nav.hideBars = count > 0 } }
         .onChange(of: nav.tab) { t in if t == 1 { nav.hideBars = !path.isEmpty } }
+        #if targetEnvironment(macCatalyst)
+        .onReceive(NotificationCenter.default.publisher(for: .macNavigateBack)) { _ in
+            if nav.tab == 1 && !path.isEmpty { path.removeLast() }
+        }
+        #endif
     }
 
     // MARK: Live typing suggestions
@@ -495,6 +500,7 @@ struct NotificationsView: View {
                 Color.clear.frame(height: nav.bottomInset).listRowSeparator(.hidden)
             }
             .listStyle(.plain)
+            .scrollIndicators(.hidden)
             .refreshable { await store.loadNotifications() }
             .task(id: store.bskyHandle) { await store.loadNotifications() }
             .task(id: store.notifs.count) {
@@ -513,6 +519,11 @@ struct NotificationsView: View {
         .onChange(of: nav.scrollToTop) { _ in
             if nav.tab == 2 && !path.isEmpty { path = NavigationPath() }
         }
+        #if targetEnvironment(macCatalyst)
+        .onReceive(NotificationCenter.default.publisher(for: .macNavigateBack)) { _ in
+            if nav.tab == 2 && !path.isEmpty { path.removeLast() }
+        }
+        #endif
     }
 
     private func row(_ n: NotifItem) -> some View {

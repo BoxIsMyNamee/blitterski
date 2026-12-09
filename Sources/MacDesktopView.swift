@@ -21,17 +21,18 @@ struct MacDesktopRoot: View {
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
-            let showRightRail = w >= 1100
-            let compactLeft = w < 880
+            let showRightRail = w >= 1140
+            let compactLeft = w < 900
             let leftWidth: CGFloat = compactLeft ? 68 : 220
             let rightWidth: CGFloat = showRightRail ? 240 : 0
-            let centerWidth: CGFloat = min(600, max(380, w - leftWidth - rightWidth - 32))
+            let centerWidth: CGFloat = min(640, max(400, w - leftWidth - rightWidth - 32))
 
             HStack(alignment: .top, spacing: 0) {
-                Spacer(minLength: 16)
+                cushionZone
 
                 leftSidebar(compact: compactLeft)
                     .frame(width: leftWidth)
+                    .onHover { MacSwipeBus.shared.setPointerInCushion($0) }
 
                 // Center feed column with subtle left/right borders just like Bluesky & Twitter web.
                 ZStack {
@@ -52,9 +53,10 @@ struct MacDesktopRoot: View {
                 if showRightRail {
                     rightSidebar
                         .frame(width: rightWidth)
+                        .onHover { MacSwipeBus.shared.setPointerInCushion($0) }
                 }
 
-                Spacer(minLength: 16)
+                cushionZone
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(.systemBackground))
@@ -65,6 +67,13 @@ struct MacDesktopRoot: View {
         .task {
             await updater.checkForUpdate(silent: true)
         }
+    }
+
+    private var cushionZone: some View {
+        Color.clear
+            .frame(minWidth: 16, maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onHover { MacSwipeBus.shared.setPointerInCushion($0) }
     }
 
     private func page<V: View>(_ i: Int, @ViewBuilder _ v: () -> V) -> some View {
