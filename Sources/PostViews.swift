@@ -546,21 +546,58 @@ struct QuoteCard: View {
     @Environment(\.openPost) private var openPost
 
     var body: some View {
-        if quote.id.isEmpty {
-            card
-        } else {
-            // Tapping strictly inside the quoted post card opens the quoted post without hijacking outer row taps.
-            Button {
-                openPost(PostRoute(postID: quote.id, focusReply: false))
-            } label: {
-                card
-                    .contentShape(RoundedRectangle(cornerRadius: 12))
+        VStack(alignment: .leading, spacing: 6) {
+            if quote.id.isEmpty {
+                headerAndText
+            } else {
+                Button {
+                    openPost(PostRoute(postID: quote.id, focusReply: false))
+                } label: {
+                    headerAndText
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
+            if !quote.images.isEmpty {
+                let grid = HStack(spacing: 4) {
+                    ForEach(Array(quote.images.prefix(4)), id: \.self) { u in
+                        Color.clear
+                            .frame(height: 110)
+                            .overlay(CachedImage(url: u, fill: true))
+                            .clipped()
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                if quote.id.isEmpty {
+                    grid
+                } else {
+                    Button {
+                        openPost(PostRoute(postID: quote.id, focusReply: false))
+                    } label: {
+                        grid.contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            ForEach(quote.videos) { v in
+                InlineVideo(video: v)
+            }
         }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(RoundedRectangle(cornerRadius: 12))
+        .onTapGesture {
+            if !quote.id.isEmpty {
+                openPost(PostRoute(postID: quote.id, focusReply: false))
+            }
+        }
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.gray.opacity(0.35), lineWidth: 1))
     }
 
-    private var card: some View {
+    @ViewBuilder
+    private var headerAndText: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 if let a = quote.avatar { Avatar(url: a, size: 18) }
@@ -572,21 +609,7 @@ struct QuoteCard: View {
             if !quote.text.isEmpty {
                 Text(quote.text).font(.subheadline).lineLimit(6).multilineTextAlignment(.leading)
             }
-            if !quote.images.isEmpty {
-                HStack(spacing: 4) {
-                    ForEach(Array(quote.images.prefix(4)), id: \.self) { u in
-                        Color.clear
-                            .frame(height: 110)
-                            .overlay(CachedImage(url: u, fill: true))
-                            .clipped()
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.gray.opacity(0.35), lineWidth: 1))
     }
 }
 
