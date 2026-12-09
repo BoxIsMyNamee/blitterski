@@ -349,6 +349,7 @@ final class VideoSubtitleService: ObservableObject {
                     Self.writeDiskCacheAsync(cues, for: keyURL)
                 }
             case .failure(let err):
+                self.cuesByURL[keyURL] = []
                 self.errors[keyURL] = err.localizedDescription
             }
             self.drainPrefetchQueue()

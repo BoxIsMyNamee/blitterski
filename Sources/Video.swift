@@ -868,42 +868,17 @@ private struct SubtitleOverlay: View {
     @ObservedObject private var subs = VideoSubtitleService.shared
 
     var body: some View {
-        if prefs.captionsEnabled, !video.gif {
-            if let line = subs.activeText(for: video.url, at: currentTime) {
-                Text(line)
-                    .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
-                    .padding(.horizontal, 12)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-            } else if subs.loadingURLs.contains(video.url) {
-                HStack(spacing: 5) {
-                    ProgressView().controlSize(.mini).tint(.white)
-                    Text("Subtitling…")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.9))
-                }
-                .padding(.horizontal, 9).padding(.vertical, 4)
-                .background(Color.black.opacity(0.6), in: Capsule())
-                .allowsHitTesting(false)
-            } else if let err = subs.errors[video.url] {
-                Button { subs.retrySubtitles(for: video) } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.clockwise")
-                        Text(err)
-                            .lineLimit(1)
-                    }
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .padding(.horizontal, 9).padding(.vertical, 4)
-                    .background(Color.black.opacity(0.65), in: Capsule())
-                }
-                .buttonStyle(.plain)
+        if prefs.captionsEnabled, !video.gif,
+           let line = subs.activeText(for: video.url, at: currentTime) {
+            Text(line)
+                .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
                 .padding(.horizontal, 12)
-            }
+                .allowsHitTesting(false)
+                .transition(.opacity)
         }
     }
 }
