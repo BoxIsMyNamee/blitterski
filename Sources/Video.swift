@@ -89,7 +89,8 @@ struct InAppPiPItem: Identifiable {
     var id: URL { video.url }
 }
 
-/// Coordinates active video playback across the app so at most one inline video plays at a time,
+/// Coordinates active video playback across the app so at most one inline video plays at a time
+/// (the one most visible / closest to the center of the screen, never an off-screen pre-mounted row),
 /// inline playback pauses in background, and Picture-in-Picture players stay alive when dismissed.
 @MainActor
 final class VideoCoordinator: ObservableObject {
@@ -101,28 +102,106 @@ final class VideoCoordinator: ObservableObject {
     @Published var pipModel: VideoPlayerModel?
     @Published var inAppPiP: InAppPiPItem?
 
-    private var visibleInlineIDs: [UUID] = []
+    private struct InlineEntry {
+        let id: UUID
+        weak var view: UIView?
+    }
+
+    private var visibleInlines: [InlineEntry] = []
     private var observers: [NSObjectProtocol] = []
+    private var evalTimer: Timer?
 
     init() {
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.appActive = false }
+            Task { @MainActor in
+                self?.appActive = false
+                self?.syncEvalTimer()
+            }
         })
         observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.appActive = true }
+            Task { @MainActor in
+                self?.appActive = true
+                self?.syncEvalTimer()
+                self?.evaluateActiveInline()
+            }
         })
     }
 
-    func registerInline(_ id: UUID) {
-        visibleInlineIDs.removeAll { $0 == id }
-        visibleInlineIDs.append(id)
-        activeInlineID = visibleInlineIDs.last
+    func registerInline(_ id: UUID, view: UIView?) {
+        visibleInlines.removeAll { $0.id == id }
+        visibleInlines.append(InlineEntry(id: id, view: view))
+        syncEvalTimer()
+        evaluateActiveInline()
     }
 
     func unregisterInline(_ id: UUID) {
-        visibleInlineIDs.removeAll { $0 == id }
-        activeInlineID = visibleInlineIDs.last
+        visibleInlines.removeAll { $0.id == id }
+        syncEvalTimer()
+        evaluateActiveInline()
+    }
+
+    func evaluateActiveInline() {
+        visibleInlines.removeAll { $0.view == nil }
+        guard !visibleInlines.isEmpty else {
+            if activeInlineID != nil { activeInlineID = nil }
+            syncEvalTimer()
+            return
+        }
+
+        // Score every registered inline video by its actual on-screen rect in window coordinates.
+        // Off-screen rows pre-mounted by LazyVStack below/above the fold are ignored.
+        var bestID: UUID?
+        var bestScore = Double.greatestFiniteMagnitude
+        var fallbackID: UUID?
+        var fallbackHeight: CGFloat = 0
+
+        for entry in visibleInlines {
+            guard let view = entry.view, let window = view.window, !view.isHidden else { continue }
+            let bounds = view.bounds
+            guard bounds.width > 1, bounds.height > 1 else { continue }
+            let frame = view.convert(bounds, to: window)
+            let screen = window.bounds
+            let visible = frame.intersection(screen)
+            guard !visible.isNull, visible.height > 1, visible.width > 1 else { continue }
+
+            let ratio = visible.height / frame.height
+            if ratio >= 0.25 {
+                let targetY = screen.height * 0.45
+                var dist = Double(abs(frame.midY - targetY))
+                // Small hysteresis bonus for the currently playing video so nearby videos don't flicker.
+                if entry.id == activeInlineID && ratio >= 0.45 {
+                    dist -= 44.0
+                }
+                if dist < bestScore {
+                    bestScore = dist
+                    bestID = entry.id
+                }
+            } else if visible.height > fallbackHeight {
+                fallbackHeight = visible.height
+                fallbackID = entry.id
+            }
+        }
+
+        let winner = bestID ?? fallbackID
+        if activeInlineID != winner {
+            activeInlineID = winner
+        }
+    }
+
+    private func syncEvalTimer() {
+        let needTimer = appActive && !visibleInlines.isEmpty
+        if needTimer {
+            guard evalTimer == nil else { return }
+            let t = Timer(timeInterval: 0.15, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.evaluateActiveInline() }
+            }
+            RunLoop.main.add(t, forMode: .common)
+            evalTimer = t
+        } else {
+            evalTimer?.invalidate()
+            evalTimer = nil
+        }
     }
 }
 
@@ -878,6 +957,12 @@ struct InlineVideo: View {
             .frame(maxWidth: .infinity)
             .aspectRatio(displayRatio, contentMode: .fit)
             .frame(maxHeight: 460)
+            .background(
+                InlineVisibilityProbe(
+                    token: token,
+                    eligible: onScreen && mediaActive && autoplayVideo
+                )
+            )
             .overlay {
                 ZStack {
                     if let p = video.poster {
@@ -932,23 +1017,78 @@ struct InlineVideo: View {
             .clipShape(RoundedRectangle(cornerRadius: 12))
             .onAppear {
                 onScreen = true
-                if mediaActive && autoplayVideo { coordinator.registerInline(token) }
             }
             .onDisappear {
                 onScreen = false
                 coordinator.unregisterInline(token)
             }
-            .onChange(of: mediaActive) { active in
-                if active && onScreen && autoplayVideo {
-                    coordinator.registerInline(token)
-                } else {
-                    coordinator.unregisterInline(token)
-                }
-            }
             .fullScreenCover(item: $viewing) { v in
                 VideoViewer(video: v, model: VideoPlayerPool.shared.model(for: v), keepPlayingOnDismiss: autoplayVideo)
                     .modifier(ClearFullScreenBackground())
             }
+    }
+}
+
+/// Zero-overhead non-interactive UIView probe that reports an InlineVideo's window frame
+/// to `VideoCoordinator` so the most centered on-screen video plays.
+private struct InlineVisibilityProbe: UIViewRepresentable {
+    let token: UUID
+    let eligible: Bool
+
+    final class ProbeView: UIView {
+        var token: UUID = UUID()
+        var eligible: Bool = false
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            sync()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if eligible && window != nil {
+                Task { @MainActor in VideoCoordinator.shared.evaluateActiveInline() }
+            }
+        }
+
+        func sync() {
+            let id = token
+            let ok = eligible && window != nil
+            Task { @MainActor [weak self] in
+                if ok, let self {
+                    VideoCoordinator.shared.registerInline(id, view: self)
+                } else {
+                    VideoCoordinator.shared.unregisterInline(id)
+                }
+            }
+        }
+    }
+
+    func makeUIView(context: Context) -> ProbeView {
+        let v = ProbeView()
+        v.isUserInteractionEnabled = false
+        v.backgroundColor = .clear
+        v.token = token
+        v.eligible = eligible
+        return v
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        let changed = uiView.token != token || uiView.eligible != eligible
+        if uiView.token != token {
+            let old = uiView.token
+            Task { @MainActor in VideoCoordinator.shared.unregisterInline(old) }
+        }
+        uiView.token = token
+        uiView.eligible = eligible
+        if changed {
+            uiView.sync()
+        }
+    }
+
+    static func dismantleUIView(_ uiView: ProbeView, coordinator: ()) {
+        let id = uiView.token
+        Task { @MainActor in VideoCoordinator.shared.unregisterInline(id) }
     }
 }
 
