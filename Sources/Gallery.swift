@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Photos
 
 /// Small shared image cache so thumbnails and the full-screen viewer don't re-download.
 final class ImageLoader {
@@ -303,11 +304,13 @@ struct GalleryView: View {
     private func save() async {
         guard urls.indices.contains(index) else { return }
         let u = urls[index]
-        let img = await ImageLoader.shared.load(ImageLoader.fullSize(u)) ?? ImageLoader.shared.cached(u)
-        guard let img else { flash("Couldn't load the image"); return }
-        let saver = PhotoSaver { ok in flash(ok ? "Saved to Photos" : "Couldn't save (allow Photos access)") }
-        PhotoSaver.retain(saver)
-        UIImageWriteToSavedPhotosAlbum(img, saver, #selector(PhotoSaver.done(_:error:context:)), nil)
+        let full = ImageLoader.fullSize(u)
+        let fallback = ImageLoader.shared.cached(full) ?? ImageLoader.shared.cached(u)
+        if let err = await MediaSaver.saveImage(url: full, fallbackURL: full != u ? u : nil, fallbackImage: fallback) {
+            flash(err)
+        } else {
+            flash("Saved to Photos")
+        }
     }
 
     private func flash(_ s: String) {
@@ -319,35 +322,60 @@ struct GalleryView: View {
     }
 }
 
-final class PhotoSaver: NSObject {
-    private static let lock = NSLock()
-    private static var active: Set<PhotoSaver> = []
+enum MediaSaver {
+    static func saveImage(url: URL, fallbackURL: URL? = nil, fallbackImage: UIImage? = nil) async -> String? {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            return "Couldn't save (allow Photos access)"
+        }
 
-    static func retain(_ saver: PhotoSaver) {
-        lock.lock()
-        active.insert(saver)
-        lock.unlock()
-    }
+        var payload = await fetchEncodedImageData(from: url)
+        if payload == nil, let fallbackURL {
+            payload = await fetchEncodedImageData(from: fallbackURL)
+        }
+        if payload == nil, let img = fallbackImage {
+            payload = img.jpegData(compressionQuality: 0.95) ?? img.pngData()
+        }
+        guard let data = payload else { return "Couldn't load the image" }
 
-    private static func release(_ saver: PhotoSaver) {
-        lock.lock()
-        active.remove(saver)
-        lock.unlock()
-    }
-
-    let result: (Bool) -> Void
-    init(_ r: @escaping (Bool) -> Void) { result = r }
-    @objc func videoDone(_ path: String, error: NSError?, context: UnsafeRawPointer?) {
-        DispatchQueue.main.async {
-            self.result(error == nil)
-            PhotoSaver.release(self)
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let req = PHAssetCreationRequest.forAsset()
+                req.addResource(with: .photo, data: data, options: nil)
+            }
+            return nil
+        } catch {
+            return "Couldn't save: \(error.localizedDescription)"
         }
     }
-    @objc func done(_ image: UIImage, error: NSError?, context: UnsafeRawPointer?) {
-        DispatchQueue.main.async {
-            self.result(error == nil)
-            PhotoSaver.release(self)
+
+    static func saveVideo(at fileURL: URL) async -> String? {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            return "Couldn't save (allow Photos access)"
         }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
+            }
+            return nil
+        } catch {
+            return "Couldn't save: \(error.localizedDescription)"
+        }
+    }
+
+    private static func fetchEncodedImageData(from url: URL) async -> Data? {
+        guard let (raw, resp) = try? await URLSession.shared.data(from: url),
+              !raw.isEmpty else { return nil }
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) { return nil }
+        let mime = (resp as? HTTPURLResponse)?.mimeType?.lowercased() ?? ""
+        if mime == "image/jpeg" || mime == "image/png" || mime == "image/heic" || mime == "image/gif" {
+            return raw
+        }
+        if let ui = UIImage(data: raw) {
+            return ui.jpegData(compressionQuality: 0.95) ?? ui.pngData()
+        }
+        return nil
     }
 }
 

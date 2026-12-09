@@ -1553,19 +1553,18 @@ struct VideoViewer: View {
         guard !saving else { return }
         saving = true
         flash("Saving…")
+        defer { saving = false }
         do {
             let (tmp, _) = try await URLSession.shared.download(from: saveURL)
             let dest = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
             try FileManager.default.moveItem(at: tmp, to: dest)
-            let saver = PhotoSaver { ok in
-                try? FileManager.default.removeItem(at: dest)
-                saving = false
-                flash(ok ? "Saved to Photos" : "Couldn't save (allow Photos access)")
+            defer { try? FileManager.default.removeItem(at: dest) }
+            if let err = await MediaSaver.saveVideo(at: dest) {
+                flash(err)
+            } else {
+                flash("Saved to Photos")
             }
-            PhotoSaver.retain(saver)
-            UISaveVideoAtPathToSavedPhotosAlbum(dest.path, saver, #selector(PhotoSaver.videoDone(_:error:context:)), nil)
         } catch {
-            saving = false
             flash("Couldn't download the video")
         }
     }
