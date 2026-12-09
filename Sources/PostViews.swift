@@ -247,59 +247,120 @@ struct ImageGrid: View {
         Group {
             if urls.count == 1 {
                 SingleFeedImage(url: urls[0], knownRatio: ratio, allURLs: urls)
-            } else if urls.count == 3 || urls.count >= 5 {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(Array(urls.enumerated()), id: \.offset) { i, u in
-                            Color.clear
-                                .frame(width: 215, height: 220)
-                                .overlay(CachedImage(url: u, fill: true))
-                                .clipped()
-                                .overlay {
-                                    GeometryReader { geo in
-                                        Color.clear
-                                            .contentShape(Rectangle())
-                                            .onTapGesture {
-                                                MediaPresenter.shared.openGallery(
-                                                    urls: urls,
-                                                    index: i,
-                                                    sourceFrame: geo.frame(in: .global),
-                                                    cornerRadius: 12
-                                                )
-                                            }
-                                    }
-                                }
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
-                        }
-                    }
-                }
             } else {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 4), GridItem(.flexible(), spacing: 4)], spacing: 4) {
-                    ForEach(Array(urls.enumerated()), id: \.offset) { i, u in
-                        Color.clear
-                            .frame(height: urls.count == 2 ? 220 : 130)
-                            .overlay(CachedImage(url: u, fill: true))
-                            .clipped()
-                            .overlay {
-                                GeometryReader { geo in
-                                    Color.clear
-                                        .contentShape(Rectangle())
-                                        .onTapGesture {
-                                            MediaPresenter.shared.openGallery(
-                                                urls: urls,
-                                                index: i,
-                                                sourceFrame: geo.frame(in: .global),
-                                                cornerRadius: 12
-                                            )
-                                        }
-                                }
-                            }
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+                #if targetEnvironment(macCatalyst)
+                macGrid
+                #else
+                iosGrid
+                #endif
             }
         }
     }
+
+    @ViewBuilder
+    private func tile(url: URL, index: Int, height: CGFloat, extraCount: Int = 0) -> some View {
+        Color.clear
+            .frame(height: height)
+            .overlay(CachedImage(url: url, fill: true))
+            .clipped()
+            .overlay {
+                if extraCount > 0 {
+                    ZStack {
+                        Color.black.opacity(0.45)
+                        Text("+\(extraCount)")
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(.white)
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+            .overlay {
+                GeometryReader { geo in
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            MediaPresenter.shared.openGallery(
+                                urls: urls,
+                                index: index,
+                                sourceFrame: geo.frame(in: .global),
+                                cornerRadius: 12
+                            )
+                        }
+                }
+            }
+    }
+
+    #if targetEnvironment(macCatalyst)
+    @ViewBuilder
+    private var macGrid: some View {
+        if urls.count == 2 {
+            HStack(spacing: 2) {
+                tile(url: urls[0], index: 0, height: 260)
+                tile(url: urls[1], index: 1, height: 260)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        } else if urls.count == 3 {
+            HStack(spacing: 2) {
+                tile(url: urls[0], index: 0, height: 282)
+                VStack(spacing: 2) {
+                    tile(url: urls[1], index: 1, height: 140)
+                    tile(url: urls[2], index: 2, height: 140)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        } else if urls.count == 4 {
+            let cols = [
+                GridItem(.flexible(), spacing: 2),
+                GridItem(.flexible(), spacing: 2),
+            ]
+            LazyVGrid(columns: cols, spacing: 2) {
+                ForEach(Array(urls.enumerated()), id: \.offset) { i, u in
+                    tile(url: u, index: i, height: 170)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        } else {
+            // 5+ photos: 3x2 grid (up to 6 visible) with +N badge on the 6th tile, matching desktop Twitter.
+            let visible = Array(urls.prefix(6))
+            let overflow = max(0, urls.count - 6)
+            let cols = [
+                GridItem(.flexible(), spacing: 2),
+                GridItem(.flexible(), spacing: 2),
+                GridItem(.flexible(), spacing: 2),
+            ]
+            LazyVGrid(columns: cols, spacing: 2) {
+                ForEach(Array(visible.enumerated()), id: \.offset) { i, u in
+                    tile(url: u, index: i, height: 185, extraCount: (i == 5 ? overflow : 0))
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+    }
+    #endif
+
+    #if !targetEnvironment(macCatalyst)
+    @ViewBuilder
+    private var iosGrid: some View {
+        if urls.count == 3 || urls.count >= 5 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(Array(urls.enumerated()), id: \.offset) { i, u in
+                        tile(url: u, index: i, height: 220)
+                            .frame(width: 215)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                }
+            }
+        } else {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 4), GridItem(.flexible(), spacing: 4)], spacing: 4) {
+                ForEach(Array(urls.enumerated()), id: \.offset) { i, u in
+                    tile(url: u, index: i, height: urls.count == 2 ? 220 : 130)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+    }
+    #endif
 }
 
 /// Renders a single feed photo at its full natural aspect ratio without cropping tall images.
