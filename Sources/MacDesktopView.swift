@@ -88,17 +88,23 @@ struct MacDesktopRoot: View {
     private func leftSidebar(compact: Bool) -> some View {
         VStack(alignment: compact ? .center : .leading, spacing: 6) {
             Button {
-                if nav.tab == 0 {
+                if nav.tab == 3 {
                     nav.triggerScrollToTop()
                 } else {
-                    nav.tab = 0
+                    nav.tab = 3
                 }
             } label: {
-                Image(systemName: "bubble.left.and.bubble.right.fill")
-                    .font(.system(size: 26))
-                    .foregroundStyle(theme.accent)
-                    .padding(.horizontal, compact ? 0 : 12)
-                    .padding(.vertical, 8)
+                Group {
+                    if let url = store.bskyAvatarURL {
+                        Avatar(url: url, size: 36)
+                    } else {
+                        Image(systemName: "person.crop.circle.fill")
+                            .font(.system(size: 32))
+                            .foregroundStyle(theme.accent)
+                    }
+                }
+                .padding(.horizontal, compact ? 0 : 12)
+                .padding(.vertical, 6)
             }
             .buttonStyle(.plain)
             .padding(.bottom, 6)

@@ -255,8 +255,6 @@ struct HomeView: View {
             VStack(spacing: 0) {
                 #if targetEnvironment(macCatalyst)
                 MacFeedTabBar()
-                #else
-                header
                 #endif
                 if config.shown.isEmpty {
                     Spacer()
@@ -267,7 +265,7 @@ struct HomeView: View {
                     // All pages stay alive (keeps scroll positions); only the selected one is visible.
                     ZStack {
                         ForEach(config.shown) { f in
-                            FeedPage(feed: f, isActive: f.id == nav.feed, open: { path.append($0) })
+                            FeedPage(feed: f, isActive: f.id == nav.feed, openSettings: openSettings, open: { path.append($0) })
                                 .opacity(f.id == nav.feed ? 1 : 0)
                                 .allowsHitTesting(f.id == nav.feed)
                                 .environment(\.mediaActive, f.id == nav.feed && nav.tab == 0 && !nav.hideBars)
@@ -300,28 +298,12 @@ struct HomeView: View {
             nav.feed = config.shown.first?.id ?? ""
         }
     }
-
-    private var header: some View {
-        HStack {
-            Button(action: openSettings) {
-                Image(systemName: "line.3.horizontal").font(.title3).foregroundStyle(.primary)
-            }
-            Spacer()
-            Button { nav.triggerScrollToTop() } label: {
-                Image(systemName: "bubble.left.and.bubble.right.fill")
-                    .font(.title2).foregroundStyle(theme.accent)
-            }
-            .buttonStyle(.plain)
-            Spacer()
-            Color.clear.frame(width: 24, height: 24)
-        }
-        .padding(.horizontal).padding(.vertical, 8)
-    }
 }
 
 struct FeedPage: View {
     let feed: FeedDef
     let isActive: Bool
+    let openSettings: () -> Void
     let open: (PostRoute) -> Void
     @EnvironmentObject var store: FeedStore
     @EnvironmentObject var theme: Theme
@@ -333,6 +315,9 @@ struct FeedPage: View {
             ScrollView(showsIndicators: false) {
                 LazyVStack(spacing: 0) {
                     Color.clear.frame(height: 0).id("feed-top")
+                    #if !targetEnvironment(macCatalyst)
+                    mobileHeader
+                    #endif
                     #if targetEnvironment(macCatalyst)
                     if state.loading && !state.posts.isEmpty {
                         HStack(spacing: 8) {
@@ -429,4 +414,27 @@ struct FeedPage: View {
             if p.id == lastID { Task { await store.loadMore(feed) } }
         }
     }
+
+    #if !targetEnvironment(macCatalyst)
+    private var mobileHeader: some View {
+        HStack {
+            Button(action: openSettings) {
+                Image(systemName: "line.3.horizontal").font(.title3).foregroundStyle(.primary)
+            }
+            Spacer()
+            Button { nav.tab = 3 } label: {
+                if let url = store.bskyAvatarURL {
+                    Avatar(url: url, size: 30)
+                } else {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.title2).foregroundStyle(theme.accent)
+                }
+            }
+            .buttonStyle(.plain)
+            Spacer()
+            Color.clear.frame(width: 24, height: 24)
+        }
+        .padding(.horizontal).padding(.vertical, 8)
+    }
+    #endif
 }

@@ -121,6 +121,7 @@ final class FeedStore: ObservableObject {
     @Published private(set) var states: [String: State] = [:]
     @Published var xConnected: Bool
     @Published var bskyHandle: String? = nil
+    @Published var bskyAvatarURL: URL? = nil
     @Published var toast: String? = nil
     @Published var notifs: [NotifItem] = []
     @Published var notifLoading = false
@@ -153,6 +154,7 @@ final class FeedStore: ObservableObject {
 
     init() {
         xConnected = XSession.load() != nil
+        bskyAvatarURL = UserDefaults.standard.string(forKey: "bsky.avatarURL").flatMap(URL.init(string:))
         recentSearches = UserDefaults.standard.stringArray(forKey: "search.recent") ?? []
         let savedBookmarks = Self.readBookmarks()
         bookmarks = savedBookmarks
@@ -161,6 +163,20 @@ final class FeedStore: ObservableObject {
 
     func bootstrap() async {
         bskyHandle = await bsky.handle
+        await refreshMyBlueskyAvatar()
+    }
+
+    private func refreshMyBlueskyAvatar() async {
+        guard let handle = bskyHandle, !handle.isEmpty else {
+            bskyAvatarURL = nil
+            UserDefaults.standard.removeObject(forKey: "bsky.avatarURL")
+            return
+        }
+        if let profile = try? await bsky.profile(actor: handle), let url = profile.avatarURL {
+            bskyAvatarURL = url
+            UserDefaults.standard.set(url.absoluteString, forKey: "bsky.avatarURL")
+            await ImageLoader.shared.prefetch([url])
+        }
     }
 
     func state(for feed: FeedDef) -> State { states[feed.id] ?? State() }
@@ -1051,12 +1067,15 @@ final class FeedStore: ObservableObject {
         try await bsky.login(identifier: handle, password: password)
         bskyHandle = await bsky.handle
         states = [:]
+        await refreshMyBlueskyAvatar()
         await fetchSavedFeeds(config)
     }
 
     func logoutBluesky() async {
         await bsky.logout()
         bskyHandle = nil
+        bskyAvatarURL = nil
+        UserDefaults.standard.removeObject(forKey: "bsky.avatarURL")
         states = [:]
         notifs = []
         notifError = nil
