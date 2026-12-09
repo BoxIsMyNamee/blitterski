@@ -11,6 +11,7 @@ public protocol MacBridgePlugin: NSObjectProtocol {
         onDiscreteSwipe: @escaping () -> Bool,
         onCushionScroll: @escaping (Double) -> Bool,
         onNavigateBack: @escaping () -> Bool,
+        onPullRefresh: @escaping () -> Bool,
         onMediaDismiss: @escaping () -> Bool,
         onMediaNavigate: @escaping (Int) -> Bool
     )

@@ -329,6 +329,19 @@ struct FeedPage: View {
             ScrollView(showsIndicators: false) {
                 LazyVStack(spacing: 0) {
                     Color.clear.frame(height: 0).id("feed-top")
+                    #if targetEnvironment(macCatalyst)
+                    if state.loading && !state.posts.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Refreshing…")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        Divider()
+                    }
+                    #endif
                     if let e = state.error {
                         VStack(spacing: 8) {
                             Text(e).font(.footnote).foregroundStyle(.red)

@@ -43,6 +43,7 @@ struct MacDesktopRoot: View {
                 }
                 .frame(width: centerWidth)
                 .frame(maxHeight: .infinity)
+                .ignoresSafeArea(.container, edges: .top)
                 .overlay(alignment: .leading) {
                     Rectangle().fill(Color.primary.opacity(0.09)).frame(width: 1)
                 }
@@ -314,69 +315,92 @@ private struct MacFeedRailRow: View {
     }
 }
 
-/// Top feed tab bar inside the centered Home column on macOS (like Twitter / Bluesky web).
+/// Top feed tab bar inside the centered Home column on macOS (like Twitter / Bluesky web),
+/// with a full-width top strip that scrolls all the way back to the top of the feed on click.
 struct MacFeedTabBar: View {
     @EnvironmentObject var config: FeedConfig
     @EnvironmentObject var store: FeedStore
     @EnvironmentObject var theme: Theme
     @EnvironmentObject var nav: Nav
+    @State private var topHovered = false
 
     var body: some View {
-        HStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 0) {
-                        ForEach(config.shown) { f in
-                            let on = nav.feed == f.id
-                            Button {
-                                if on {
-                                    nav.triggerScrollToTop()
-                                } else {
-                                    nav.feed = f.id
-                                }
-                            } label: {
-                                VStack(spacing: 0) {
-                                    Text(config.title(f))
-                                        .font(.system(size: 14, weight: on ? .semibold : .medium))
-                                        .foregroundStyle(on ? Color.primary : Color.secondary)
-                                        .lineLimit(1)
-                                        .padding(.horizontal, 16)
-                                        .padding(.vertical, 12)
-                                    Capsule()
-                                        .fill(on ? theme.accent : Color.clear)
-                                        .frame(height: 3)
-                                        .padding(.horizontal, 14)
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .id(f.id)
-                        }
+        VStack(spacing: 0) {
+            Button {
+                nav.triggerScrollToTop()
+            } label: {
+                ZStack {
+                    Color.primary.opacity(topHovered ? 0.08 : 0.035)
+                    if topHovered {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .onChange(of: nav.feed) { id in
-                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) }
-                }
-            }
-
-            Button {
-                if let f = config.shown.first(where: { $0.id == nav.feed }) {
-                    Task { await store.refresh(f) }
-                }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 36, height: 36)
-                    .contentShape(Rectangle())
+                .frame(maxWidth: .infinity)
+                .frame(height: 24)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .padding(.trailing, 6)
+            .onHover { topHovered = $0 }
+
+            HStack(spacing: 0) {
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 0) {
+                            ForEach(config.shown) { f in
+                                let on = nav.feed == f.id
+                                Button {
+                                    if on {
+                                        nav.triggerScrollToTop()
+                                    } else {
+                                        nav.feed = f.id
+                                    }
+                                } label: {
+                                    VStack(spacing: 0) {
+                                        Text(config.title(f))
+                                            .font(.system(size: 14, weight: on ? .semibold : .medium))
+                                            .foregroundStyle(on ? Color.primary : Color.secondary)
+                                            .lineLimit(1)
+                                            .padding(.horizontal, 16)
+                                            .padding(.vertical, 12)
+                                        Capsule()
+                                            .fill(on ? theme.accent : Color.clear)
+                                            .frame(height: 3)
+                                            .padding(.horizontal, 14)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .id(f.id)
+                            }
+                        }
+                    }
+                    .onChange(of: nav.feed) { id in
+                        withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) }
+                    }
+                }
+
+                Button {
+                    if let f = config.shown.first(where: { $0.id == nav.feed }) {
+                        Task { await store.refresh(f) }
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 6)
+            }
+            .background(Color(.systemBackground))
+            .overlay(alignment: .bottom) {
+                Divider()
+            }
         }
-        .background(Color(.systemBackground))
-        .overlay(alignment: .bottom) {
-            Divider()
-        }
+        .frame(maxWidth: .infinity)
     }
 }
 

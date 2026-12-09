@@ -75,6 +75,13 @@ final class MacSwipeBus {
                 }
                 return false
             },
+            onPullRefresh: { [weak self] in
+                guard let self else { return false }
+                if Thread.isMainThread {
+                    return MainActor.assumeIsolated { self.handlePullRefresh() }
+                }
+                return false
+            },
             onMediaDismiss: { [weak self] in
                 guard let self else { return false }
                 if Thread.isMainThread {
@@ -192,6 +199,23 @@ final class MacSwipeBus {
     private func handleMediaNavigate(_ step: Int) -> Bool {
         guard let navigate = mediaNavigateHandler else { return false }
         navigate(step)
+        return true
+    }
+
+    private var lastPullRefresh: TimeInterval = 0
+
+    private func handlePullRefresh() -> Bool {
+        let now = Date().timeIntervalSinceReferenceDate
+        guard now - lastPullRefresh > 1.5 else { return false }
+        guard let window = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .compactMap({ $0.keyWindow ?? $0.windows.first })
+            .first else { return false }
+        guard let sv = findActiveVerticalScrollView(in: window) else { return false }
+        let atTop = sv.contentOffset.y <= -sv.adjustedContentInset.top + 3
+        guard atTop else { return false }
+        lastPullRefresh = now
+        NotificationCenter.default.post(name: .macRefresh, object: nil)
         return true
     }
 

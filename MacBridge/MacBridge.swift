@@ -13,6 +13,7 @@ public final class MacBridge: NSObject, MacBridgePlugin {
     private var onDiscreteSwipe: (() -> Bool)?
     private var onCushionScroll: ((Double) -> Bool)?
     private var onNavigateBack: (() -> Bool)?
+    private var onPullRefresh: (() -> Bool)?
     private var onMediaDismiss: (() -> Bool)?
     private var onMediaNavigate: ((Int) -> Bool)?
     private var mediaOpen = false
@@ -26,9 +27,11 @@ public final class MacBridge: NSObject, MacBridgePlugin {
     private var startY: CGFloat = 0
     private var lastContinuousEnd: CFTimeInterval = 0
 
-    // 2-finger right-swipe back navigation state (in padding areas).
+    // 2-finger scroll gesture state (padding right-swipe back & top pull-down refresh).
     private var backScrollX: CGFloat = 0
     private var backTriggered = false
+    private var pullDownY: CGFloat = 0
+    private var pullTriggered = false
 
     public required override init() {
         super.init()
@@ -40,6 +43,7 @@ public final class MacBridge: NSObject, MacBridgePlugin {
         onDiscreteSwipe: @escaping () -> Bool,
         onCushionScroll: @escaping (Double) -> Bool,
         onNavigateBack: @escaping () -> Bool,
+        onPullRefresh: @escaping () -> Bool,
         onMediaDismiss: @escaping () -> Bool,
         onMediaNavigate: @escaping (Int) -> Bool
     ) {
@@ -48,6 +52,7 @@ public final class MacBridge: NSObject, MacBridgePlugin {
         self.onDiscreteSwipe = onDiscreteSwipe
         self.onCushionScroll = onCushionScroll
         self.onNavigateBack = onNavigateBack
+        self.onPullRefresh = onPullRefresh
         self.onMediaDismiss = onMediaDismiss
         self.onMediaNavigate = onMediaNavigate
 
@@ -296,6 +301,8 @@ public final class MacBridge: NSObject, MacBridgePlugin {
             if event.phase == .began || event.phase == .mayBegin {
                 backScrollX = 0
                 backTriggered = false
+                pullDownY = 0
+                pullTriggered = false
             }
             let rawX = event.scrollingDeltaX
             let rawY = event.scrollingDeltaY
@@ -308,9 +315,20 @@ public final class MacBridge: NSObject, MacBridgePlugin {
                     }
                 }
             }
+            if !pullTriggered, event.phase == .changed, rawY > 0, abs(rawY) > abs(rawX) * 1.25 {
+                pullDownY += rawY
+                if pullDownY > 75 {
+                    if onPullRefresh?() == true {
+                        pullTriggered = true
+                        performHaptic()
+                    }
+                }
+            }
             if event.phase == .ended || event.phase == .cancelled {
                 backScrollX = 0
                 backTriggered = false
+                pullDownY = 0
+                pullTriggered = false
             }
             if abs(rawY) > 0.01 {
                 let delta = event.hasPreciseScrollingDeltas ? Double(rawY) : Double(rawY) * 16.0
