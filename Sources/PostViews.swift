@@ -239,7 +239,6 @@ private struct ActionLabel: View {
 struct ImageGrid: View {
     let urls: [URL]
     var ratio: CGFloat? = nil
-    @State private var viewer: GalleryItem?
 
     var body: some View {
         Group {
@@ -249,8 +248,20 @@ struct ImageGrid: View {
                     .frame(maxWidth: .infinity, maxHeight: 420)
                     .overlay(CachedImage(url: urls[0], fill: true))
                     .clipped()
-                    .contentShape(Rectangle())
-                    .onTapGesture { viewer = GalleryItem(id: 0) }
+                    .overlay {
+                        GeometryReader { geo in
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    MediaPresenter.shared.openGallery(
+                                        urls: urls,
+                                        index: 0,
+                                        sourceFrame: geo.frame(in: .global),
+                                        cornerRadius: 12
+                                    )
+                                }
+                        }
+                    }
                     .clipShape(RoundedRectangle(cornerRadius: 12))
             } else if urls.count == 3 || urls.count >= 5 {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -260,9 +271,21 @@ struct ImageGrid: View {
                                 .frame(width: 215, height: 220)
                                 .overlay(CachedImage(url: u, fill: true))
                                 .clipped()
+                                .overlay {
+                                    GeometryReader { geo in
+                                        Color.clear
+                                            .contentShape(Rectangle())
+                                            .onTapGesture {
+                                                MediaPresenter.shared.openGallery(
+                                                    urls: urls,
+                                                    index: i,
+                                                    sourceFrame: geo.frame(in: .global),
+                                                    cornerRadius: 12
+                                                )
+                                            }
+                                    }
+                                }
                                 .clipShape(RoundedRectangle(cornerRadius: 12))
-                                .contentShape(Rectangle())
-                                .onTapGesture { viewer = GalleryItem(id: i) }
                         }
                     }
                 }
@@ -273,14 +296,25 @@ struct ImageGrid: View {
                             .frame(height: urls.count == 2 ? 220 : 130)
                             .overlay(CachedImage(url: u, fill: true))
                             .clipped()
-                            .contentShape(Rectangle())
-                            .onTapGesture { viewer = GalleryItem(id: i) }
+                            .overlay {
+                                GeometryReader { geo in
+                                    Color.clear
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            MediaPresenter.shared.openGallery(
+                                                urls: urls,
+                                                index: i,
+                                                sourceFrame: geo.frame(in: .global),
+                                                cornerRadius: 12
+                                            )
+                                        }
+                                }
+                            }
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 12))
             }
         }
-        .fullScreenCover(item: $viewer) { GalleryView(urls: urls, index: $0.id) }
     }
 }
 

@@ -929,7 +929,6 @@ struct InlineVideo: View {
     let video: PostVideo
     @State private var token = UUID()
     @State private var onScreen = false
-    @State private var viewing: PostVideo?
     @State private var discoveredRatio: CGFloat?
     @ObservedObject private var coordinator = VideoCoordinator.shared
     @Environment(\.mediaActive) private var mediaActive
@@ -989,10 +988,20 @@ struct InlineVideo: View {
                 }
             }
             .clipped()
-            .contentShape(Rectangle())
-            .onTapGesture {
-                VideoCoordinator.shared.fullScreenURL = video.url
-                viewing = video
+            .overlay {
+                GeometryReader { geo in
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            MediaPresenter.shared.openVideo(
+                                video,
+                                model: VideoPlayerPool.shared.model(for: video),
+                                keepPlayingOnDismiss: autoplayVideo,
+                                sourceFrame: geo.frame(in: .global),
+                                cornerRadius: 12
+                            )
+                        }
+                }
             }
             .overlay(alignment: .bottomLeading) {
                 if video.gif {
@@ -1021,10 +1030,6 @@ struct InlineVideo: View {
             .onDisappear {
                 onScreen = false
                 coordinator.unregisterInline(token)
-            }
-            .fullScreenCover(item: $viewing) { v in
-                VideoViewer(video: v, model: VideoPlayerPool.shared.model(for: v), keepPlayingOnDismiss: autoplayVideo)
-                    .modifier(ClearFullScreenBackground())
             }
     }
 }
@@ -1186,17 +1191,27 @@ struct VideoViewer: View {
     let video: PostVideo
     @ObservedObject var model: VideoPlayerModel
     var keepPlayingOnDismiss: Bool = true
+    var sourceFrame: CGRect = .zero
+    var cornerRadius: CGFloat = 12
+    var onDismiss: (() -> Void)? = nil
+
     @ObservedObject private var prefs = VideoPrefs.shared
     @ObservedObject private var coordinator = VideoCoordinator.shared
     @State private var viewerOwnerID = UUID()
+    @State private var expanded = false
+    @State private var closing = false
     @State private var showControls = true
     @State private var hideTask: Task<Void, Never>?
     @State private var dragY: CGFloat = 0
     @State private var note: String?
     @State private var saving = false
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismiss) private var envDismiss
 
-    private var chromeVisible: Bool { showControls && dragY == 0 }
+    private var chromeVisible: Bool { expanded && showControls && dragY == 0 }
+
+    private var hasSource: Bool {
+        sourceFrame.width > 10 && sourceFrame.height > 10
+    }
 
     private var dismissProgress: Double {
         min(Double(abs(dragY)) / 320.0, 1.0)
@@ -1205,29 +1220,42 @@ struct VideoViewer: View {
     var body: some View {
         ZStack {
             Color.black
-                .opacity(max(0.0, 0.94 * (1.0 - dismissProgress)))
+                .opacity(expanded ? max(0.0, 0.94 * (1.0 - dismissProgress)) : 0.0)
                 .ignoresSafeArea()
 
-            // Video surface + poster underneath (scales gently as you swipe to dismiss)
-            ZStack {
-                if !model.isReady, let p = video.poster {
-                    CachedImage(url: p, fill: false)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Video surface + poster underneath: starts at its inline frame and expands to fill the screen.
+            GeometryReader { fullGeo in
+                let fullW = fullGeo.size.width
+                let fullH = fullGeo.size.height
+                let globalOrigin = fullGeo.frame(in: .global).origin
+                let w = (expanded || !hasSource) ? fullW : sourceFrame.width
+                let h = (expanded || !hasSource) ? fullH : sourceFrame.height
+                let cx = (expanded || !hasSource) ? fullW / 2 : (sourceFrame.midX - globalOrigin.x)
+                let cy = (expanded || !hasSource) ? fullH / 2 : (sourceFrame.midY - globalOrigin.y)
+
+                ZStack {
+                    if !model.isReady, let p = video.poster {
+                        CachedImage(url: p, fill: !expanded)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    PlayerLayerView(player: model.player, fill: !expanded) { layer in
+                        model.attachPiP(to: layer, autoStart: !video.gif)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                PlayerLayerView(player: model.player, fill: false) { layer in
-                    model.attachPiP(to: layer, autoStart: !video.gif)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(width: w, height: h)
+                .clipShape(RoundedRectangle(cornerRadius: expanded ? 0 : cornerRadius, style: .continuous))
+                .scaleEffect(expanded ? (1.0 - CGFloat(dismissProgress) * 0.12) : 1.0)
+                .position(x: cx, y: cy)
+                .offset(y: expanded ? dragY : 0)
+                .contentShape(Rectangle())
+                .onTapGesture { toggleControls() }
+                .gesture(dismissDrag)
             }
             .ignoresSafeArea()
-            .scaleEffect(1.0 - CGFloat(dismissProgress) * 0.12)
-            .offset(y: dragY)
-            .contentShape(Rectangle())
-            .onTapGesture { toggleControls() }
-            .gesture(dismissDrag)
 
             // Center status / transport controls
-            if dragY == 0 {
+            if expanded && dragY == 0 {
                 centerOverlay
             }
 
@@ -1237,7 +1265,7 @@ struct VideoViewer: View {
                     .opacity(chromeVisible ? 1 : 0)
                     .allowsHitTesting(chromeVisible)
                 Spacer()
-                if dragY == 0 {
+                if expanded && dragY == 0 {
                     SubtitleOverlay(video: video, currentTime: model.currentTime, compact: false)
                         .padding(.bottom, chromeVisible ? 8 : 28)
                 }
@@ -1258,7 +1286,7 @@ struct VideoViewer: View {
                     .transition(.opacity)
             }
         }
-        .statusBarHidden(!showControls)
+        .statusBarHidden(expanded && !showControls)
         .onAppear {
             VideoCoordinator.shared.fullScreenURL = video.url
             if VideoCoordinator.shared.inAppPiP?.video.url == video.url {
@@ -1273,6 +1301,9 @@ struct VideoViewer: View {
             model.claimPlayback(owner: viewerOwnerID)
             if prefs.captionsEnabled && !video.gif && Translator.shared.hasGeminiKey {
                 VideoSubtitleService.shared.ensureSubtitles(for: video)
+            }
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                expanded = true
             }
             scheduleHide()
         }
@@ -1302,6 +1333,22 @@ struct VideoViewer: View {
         }
     }
 
+    private func close(immediate: Bool = false) {
+        guard !closing else { return }
+        closing = true
+        if immediate {
+            if let onDismiss { onDismiss() } else { envDismiss() }
+            return
+        }
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+            expanded = false
+            dragY = 0
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
+            if let onDismiss { onDismiss() } else { envDismiss() }
+        }
+    }
+
     private var dismissDrag: some Gesture {
         DragGesture(minimumDistance: 14)
             .onChanged { v in
@@ -1312,7 +1359,7 @@ struct VideoViewer: View {
             .onEnded { v in
                 guard dragY != 0 else { return }
                 if abs(v.translation.height) > 95 || abs(v.predictedEndTranslation.height) > 380 {
-                    dismiss()
+                    close()
                 } else {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) { dragY = 0 }
                 }
@@ -1401,7 +1448,7 @@ struct VideoViewer: View {
                     // Tapping the PiP button pops into the floating in-app corner mini-player
                     // so you can keep scrolling the app while watching.
                     VideoCoordinator.shared.inAppPiP = InAppPiPItem(video: video, model: model)
-                    dismiss()
+                    close(immediate: true)
                 } label: {
                     Image(systemName: "pip.enter")
                         .font(.headline)
@@ -1429,7 +1476,7 @@ struct VideoViewer: View {
                 .buttonStyle(.plain)
                 .disabled(saving)
             }
-            Button { dismiss() } label: {
+            Button { close() } label: {
                 Image(systemName: "xmark")
                     .font(.headline)
                     .foregroundStyle(.white)
@@ -1630,7 +1677,6 @@ private func formatVideoTime(_ seconds: Double) -> String {
 /// inside `VideoViewer` so the user can keep scrolling the app while watching.
 struct InAppPiPOverlay: View {
     @ObservedObject private var coordinator = VideoCoordinator.shared
-    @State private var expanded: InAppPiPItem?
 
     var body: some View {
         GeometryReader { geo in
@@ -1639,9 +1685,14 @@ struct InAppPiPOverlay: View {
                     item: item,
                     bounds: geo.size,
                     safeInsets: geo.safeAreaInsets,
-                    onExpand: {
-                        VideoCoordinator.shared.fullScreenURL = item.video.url
-                        expanded = item
+                    onExpand: { frame in
+                        MediaPresenter.shared.openVideo(
+                            item.video,
+                            model: item.model,
+                            keepPlayingOnDismiss: false,
+                            sourceFrame: frame,
+                            cornerRadius: 14
+                        )
                     },
                     onClose: {
                         item.model.pause()
@@ -1655,10 +1706,6 @@ struct InAppPiPOverlay: View {
             }
         }
         .allowsHitTesting(coordinator.inAppPiP != nil)
-        .fullScreenCover(item: $expanded) { item in
-            VideoViewer(video: item.video, model: item.model, keepPlayingOnDismiss: false)
-                .modifier(ClearFullScreenBackground())
-        }
     }
 }
 
@@ -1666,7 +1713,7 @@ private struct InAppPiPCard: View {
     let item: InAppPiPItem
     let bounds: CGSize
     let safeInsets: EdgeInsets
-    let onExpand: () -> Void
+    let onExpand: (CGRect) -> Void
     let onClose: () -> Void
 
     @ObservedObject private var model: VideoPlayerModel
@@ -1676,7 +1723,7 @@ private struct InAppPiPCard: View {
     @State private var cornerBottom = true
     @State private var dragOffset: CGSize = .zero
 
-    init(item: InAppPiPItem, bounds: CGSize, safeInsets: EdgeInsets, onExpand: @escaping () -> Void, onClose: @escaping () -> Void) {
+    init(item: InAppPiPItem, bounds: CGSize, safeInsets: EdgeInsets, onExpand: @escaping (CGRect) -> Void, onClose: @escaping () -> Void) {
         self.item = item
         self.bounds = bounds
         self.safeInsets = safeInsets
@@ -1761,7 +1808,17 @@ private struct InAppPiPCard: View {
             x: restingCenter.x + dragOffset.width,
             y: restingCenter.y + dragOffset.height
         )
-        .onTapGesture(perform: onExpand)
+        .onTapGesture {
+            let cx = restingCenter.x + dragOffset.width
+            let cy = restingCenter.y + dragOffset.height
+            let frame = CGRect(
+                x: cx - cardSize.width / 2,
+                y: cy - cardSize.height / 2,
+                width: cardSize.width,
+                height: cardSize.height
+            )
+            onExpand(frame)
+        }
         .gesture(
             DragGesture()
                 .onChanged { v in dragOffset = v.translation }

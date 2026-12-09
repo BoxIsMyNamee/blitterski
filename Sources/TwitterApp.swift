@@ -36,6 +36,7 @@ struct RootView: View {
             }
             .sheet(isPresented: $nav.showCompose) { ComposeView() }
             .overlay { InAppPiPOverlay() }
+            .overlay { MediaOverlayHost() }
             .overlay(alignment: .top) {
                 if let t = store.toast {
                     Text(t)

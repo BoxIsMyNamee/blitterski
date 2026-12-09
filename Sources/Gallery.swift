@@ -114,44 +114,146 @@ struct CachedImage: View {
     }
 }
 
-struct GalleryItem: Identifiable { let id: Int }
+enum MediaPresentation: Identifiable {
+    case gallery(id: UUID = UUID(), urls: [URL], index: Int, sourceFrame: CGRect, cornerRadius: CGFloat)
+    case video(id: UUID = UUID(), video: PostVideo, model: VideoPlayerModel, keepPlayingOnDismiss: Bool, sourceFrame: CGRect, cornerRadius: CGFloat)
+
+    var id: UUID {
+        switch self {
+        case .gallery(let id, _, _, _, _): return id
+        case .video(let id, _, _, _, _, _): return id
+        }
+    }
+}
+
+/// Presents photos and videos as an in-app root overlay that expands directly from the tapped frame
+/// instead of sliding up from the bottom like a modal sheet.
+@MainActor
+final class MediaPresenter: ObservableObject {
+    static let shared = MediaPresenter()
+    @Published var active: MediaPresentation?
+
+    func openGallery(urls: [URL], index: Int, sourceFrame: CGRect, cornerRadius: CGFloat = 12) {
+        active = .gallery(urls: urls, index: index, sourceFrame: sourceFrame, cornerRadius: cornerRadius)
+    }
+
+    func openVideo(_ video: PostVideo, model: VideoPlayerModel, keepPlayingOnDismiss: Bool, sourceFrame: CGRect, cornerRadius: CGFloat = 12) {
+        VideoCoordinator.shared.fullScreenURL = video.url
+        active = .video(video: video, model: model, keepPlayingOnDismiss: keepPlayingOnDismiss, sourceFrame: sourceFrame, cornerRadius: cornerRadius)
+    }
+
+    func dismiss(id: UUID) {
+        if active?.id == id {
+            active = nil
+        }
+    }
+}
+
+struct MediaOverlayHost: View {
+    @ObservedObject private var presenter = MediaPresenter.shared
+
+    var body: some View {
+        ZStack {
+            if let item = presenter.active {
+                switch item {
+                case .gallery(let id, let urls, let index, let sourceFrame, let cornerRadius):
+                    GalleryView(
+                        urls: urls,
+                        index: index,
+                        sourceFrame: sourceFrame,
+                        cornerRadius: cornerRadius,
+                        onDismiss: { presenter.dismiss(id: id) }
+                    )
+                    .id(id)
+                case .video(let id, let video, let model, let keepPlayingOnDismiss, let sourceFrame, let cornerRadius):
+                    VideoViewer(
+                        video: video,
+                        model: model,
+                        keepPlayingOnDismiss: keepPlayingOnDismiss,
+                        sourceFrame: sourceFrame,
+                        cornerRadius: cornerRadius,
+                        onDismiss: { presenter.dismiss(id: id) }
+                    )
+                    .id(id)
+                }
+            }
+        }
+        .allowsHitTesting(presenter.active != nil)
+    }
+}
 
 struct GalleryView: View {
     let urls: [URL]
+    let initialIndex: Int
+    var sourceFrame: CGRect = .zero
+    var cornerRadius: CGFloat = 12
+    var onDismiss: (() -> Void)? = nil
+
     @State var index: Int
+    @State private var expanded = false
+    @State private var closing = false
     @State private var dragY: CGFloat = 0
     @State private var note: String?
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismiss) private var envDismiss
+
+    init(urls: [URL], index: Int, sourceFrame: CGRect = .zero, cornerRadius: CGFloat = 12, onDismiss: (() -> Void)? = nil) {
+        self.urls = urls
+        self.initialIndex = index
+        self.sourceFrame = sourceFrame
+        self.cornerRadius = cornerRadius
+        self.onDismiss = onDismiss
+        _index = State(initialValue: index)
+    }
 
     private var dismissProgress: Double {
         min(Double(abs(dragY)) / 320.0, 1.0)
     }
 
+    private var hasSource: Bool {
+        sourceFrame.width > 10 && sourceFrame.height > 10
+    }
+
     var body: some View {
         ZStack(alignment: .topTrailing) {
             Color.black
-                .opacity(max(0.0, 0.92 * (1.0 - dismissProgress)))
+                .opacity(expanded ? max(0.0, 0.92 * (1.0 - dismissProgress)) : 0.0)
                 .ignoresSafeArea()
-            TabView(selection: $index) {
-                ForEach(Array(urls.enumerated()), id: \.offset) { i, u in
-                    ZoomableImage(
-                        url: u,
-                        onDrag: { dragY = $0 },
-                        onDragEnd: { dy, vy in
-                            if abs(dy) > 85 || abs(vy) > 550 {
-                                dismiss()
-                            } else {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) { dragY = 0 }
-                            }
-                        },
-                        onSave: { Task { await save() } })
-                    .tag(i).ignoresSafeArea()
+
+            GeometryReader { fullGeo in
+                let fullW = fullGeo.size.width
+                let fullH = fullGeo.size.height
+                let globalOrigin = fullGeo.frame(in: .global).origin
+                let canZoomBack = hasSource && index == initialIndex
+                let w = (expanded || !canZoomBack) ? fullW : sourceFrame.width
+                let h = (expanded || !canZoomBack) ? fullH : sourceFrame.height
+                let cx = (expanded || !canZoomBack) ? fullW / 2 : (sourceFrame.midX - globalOrigin.x)
+                let cy = (expanded || !canZoomBack) ? fullH / 2 : (sourceFrame.midY - globalOrigin.y)
+
+                TabView(selection: $index) {
+                    ForEach(Array(urls.enumerated()), id: \.offset) { i, u in
+                        ZoomableImage(
+                            url: u,
+                            onDrag: { dragY = $0 },
+                            onDragEnd: { dy, vy in
+                                if abs(dy) > 85 || abs(vy) > 550 {
+                                    close()
+                                } else {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) { dragY = 0 }
+                                }
+                            },
+                            onSave: { Task { await save() } })
+                        .tag(i)
+                    }
                 }
+                .tabViewStyle(.page(indexDisplayMode: urls.count > 1 ? .automatic : .never))
+                .frame(width: w, height: h)
+                .clipShape(RoundedRectangle(cornerRadius: expanded ? 0 : cornerRadius, style: .continuous))
+                .scaleEffect(expanded ? (1.0 - CGFloat(dismissProgress) * 0.12) : (canZoomBack ? 1.0 : 0.88))
+                .opacity(expanded || canZoomBack ? 1.0 : 0.0)
+                .position(x: cx, y: cy)
+                .offset(y: expanded ? dragY : 0)
             }
-            .tabViewStyle(.page(indexDisplayMode: urls.count > 1 ? .automatic : .never))
             .ignoresSafeArea()
-            .scaleEffect(1.0 - CGFloat(dismissProgress) * 0.12)
-            .offset(y: dragY)
 
             HStack(spacing: 10) {
                 Button { Task { await save() } } label: {
@@ -160,7 +262,7 @@ struct GalleryView: View {
                         .frame(width: 40, height: 40)
                         .background(Color.black.opacity(0.55), in: Circle())
                 }
-                Button { dismiss() } label: {
+                Button { close() } label: {
                     Image(systemName: "xmark")
                         .font(.headline).foregroundStyle(.white)
                         .frame(width: 40, height: 40)
@@ -168,7 +270,7 @@ struct GalleryView: View {
                 }
             }
             .padding(16)
-            .opacity(dragY == 0 ? 1 : 0)
+            .opacity(expanded && dragY == 0 ? 1 : 0)
         }
         .overlay(alignment: .bottom) {
             if let note {
@@ -179,7 +281,23 @@ struct GalleryView: View {
                     .transition(.opacity)
             }
         }
-        .modifier(ClearFullScreenBackground())
+        .onAppear {
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                expanded = true
+            }
+        }
+    }
+
+    private func close() {
+        guard !closing else { return }
+        closing = true
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+            expanded = false
+            dragY = 0
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
+            if let onDismiss { onDismiss() } else { envDismiss() }
+        }
     }
 
     private func save() async {

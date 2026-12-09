@@ -7,13 +7,8 @@ private enum ProfileTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-private struct ProfileMediaShowcase: Identifiable {
-    let id = UUID()
-    let url: URL
-}
-
 /// Full-featured profile screen for a Twitter or Bluesky account:
-/// edge-to-edge tappable banner, overlapping ringed tappable PFP (both open full-res in `GalleryView`),
+/// edge-to-edge tappable banner, overlapping ringed tappable PFP (both expand in-place to full-res),
 /// bio with links, follower/following/post stats, and Posts / Replies / Media tabs.
 struct ProfileView: View {
     let initialProfile: UserProfile
@@ -22,7 +17,6 @@ struct ProfileView: View {
     @Environment(\.openPost) private var openPost
     @State private var isVisible = true
     @State private var selectedTab: ProfileTab = .posts
-    @State private var showcase: ProfileMediaShowcase?
 
     var body: some View {
         let profile = store.resolvedProfile(initialProfile)
@@ -92,7 +86,7 @@ struct ProfileView: View {
             .animation(.easeOut(duration: 0.2), value: selectedTab)
             .animation(.easeOut(duration: 0.2), value: filtered.count)
         }
-        .environment(\.mediaActive, isVisible && showcase == nil)
+        .environment(\.mediaActive, isVisible)
         .onAppear { isVisible = true }
         .onDisappear { isVisible = false }
         .navigationTitle(profile.name)
@@ -105,9 +99,6 @@ struct ProfileView: View {
                     [p.avatarURL].compactMap { $0 } + p.images + p.videos.compactMap(\.poster)
                 }
             await ImageLoader.shared.prefetch(urls)
-        }
-        .fullScreenCover(item: $showcase) { item in
-            GalleryView(urls: [item.url], index: 0)
         }
     }
 
@@ -133,7 +124,7 @@ struct ProfileView: View {
 
     private func header(_ p: UserProfile) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Tappable full-width banner -> opens full-res in showcase theater
+            // Tappable full-width banner -> expands in-place to full-res
             ZStack {
                 if let banner = p.bannerURL {
                     Color.clear
@@ -149,27 +140,46 @@ struct ProfileView: View {
             }
             .frame(height: 144)
             .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if let url = p.fullResBannerURL {
-                    showcase = ProfileMediaShowcase(url: url)
+            .overlay {
+                GeometryReader { geo in
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            if let url = p.fullResBannerURL {
+                                MediaPresenter.shared.openGallery(
+                                    urls: [url],
+                                    index: 0,
+                                    sourceFrame: geo.frame(in: .global),
+                                    cornerRadius: 0
+                                )
+                            }
+                        }
                 }
             }
 
-            // Overlapping tappable avatar -> opens full-res in showcase theater
+            // Overlapping tappable avatar -> expands in-place to full-res
             HStack(alignment: .bottom) {
-                Button {
-                    if let url = p.fullResAvatarURL {
-                        showcase = ProfileMediaShowcase(url: url)
+                Avatar(url: p.avatarURL, size: 82)
+                    .padding(3.5)
+                    .background(Color(.systemBackground), in: Circle())
+                    .overlay {
+                        GeometryReader { geo in
+                            Color.clear
+                                .contentShape(Circle())
+                                .onTapGesture {
+                                    if let url = p.fullResAvatarURL {
+                                        MediaPresenter.shared.openGallery(
+                                            urls: [url],
+                                            index: 0,
+                                            sourceFrame: geo.frame(in: .global),
+                                            cornerRadius: 41
+                                        )
+                                    }
+                                }
+                        }
                     }
-                } label: {
-                    Avatar(url: p.avatarURL, size: 82)
-                        .padding(3.5)
-                        .background(Color(.systemBackground), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .offset(y: -40)
-                .padding(.bottom, -40)
+                    .offset(y: -40)
+                    .padding(.bottom, -40)
 
                 Spacer()
 
