@@ -86,11 +86,13 @@ final class ImageLoader {
 struct CachedImage: View {
     let url: URL
     var fill = false
+    var onLoad: ((CGSize) -> Void)? = nil
     @State private var image: UIImage?
 
-    init(url: URL, fill: Bool = false) {
+    init(url: URL, fill: Bool = false, onLoad: ((CGSize) -> Void)? = nil) {
         self.url = url
         self.fill = fill
+        self.onLoad = onLoad
         _image = State(initialValue: ImageLoader.shared.cached(url)) // no gray flash for cached images
     }
 
@@ -106,9 +108,12 @@ struct CachedImage: View {
         .task(id: url) {
             let cached = ImageLoader.shared.cached(url)
             if image !== cached { image = cached }
-            if image == nil {
+            if let cached {
+                onLoad?(cached.size)
+            } else if image == nil {
                 let img = await ImageLoader.shared.load(url)
                 guard !Task.isCancelled else { return }
+                if let img { onLoad?(img.size) }
                 withAnimation(.easeIn(duration: 0.15)) { image = img }
             }
         }

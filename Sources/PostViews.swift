@@ -243,26 +243,7 @@ struct ImageGrid: View {
     var body: some View {
         Group {
             if urls.count == 1 {
-                Color.clear
-                    .aspectRatio(ratio ?? 4 / 3, contentMode: .fit)
-                    .frame(maxWidth: .infinity, maxHeight: 420)
-                    .overlay(CachedImage(url: urls[0], fill: true))
-                    .clipped()
-                    .overlay {
-                        GeometryReader { geo in
-                            Color.clear
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    MediaPresenter.shared.openGallery(
-                                        urls: urls,
-                                        index: 0,
-                                        sourceFrame: geo.frame(in: .global),
-                                        cornerRadius: 12
-                                    )
-                                }
-                        }
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                SingleFeedImage(url: urls[0], knownRatio: ratio, allURLs: urls)
             } else if urls.count == 3 || urls.count >= 5 {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -315,6 +296,60 @@ struct ImageGrid: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12))
             }
         }
+    }
+}
+
+/// Renders a single feed photo at its full natural aspect ratio without cropping tall images.
+private struct SingleFeedImage: View {
+    let url: URL
+    let knownRatio: CGFloat?
+    let allURLs: [URL]
+    @State private var measuredRatio: CGFloat?
+
+    init(url: URL, knownRatio: CGFloat?, allURLs: [URL]) {
+        self.url = url
+        self.knownRatio = knownRatio
+        self.allURLs = allURLs
+        if knownRatio == nil, let cached = ImageLoader.shared.cached(url), cached.size.height > 0 {
+            _measuredRatio = State(initialValue: cached.size.width / cached.size.height)
+        }
+    }
+
+    private var displayRatio: CGFloat {
+        let raw = knownRatio ?? measuredRatio ?? (4.0 / 3.0)
+        return min(max(raw, 0.35), 2.5)
+    }
+
+    var body: some View {
+        Color.clear
+            .frame(maxWidth: .infinity)
+            .aspectRatio(displayRatio, contentMode: .fit)
+            .overlay(
+                CachedImage(url: url, fill: true) { size in
+                    if knownRatio == nil, size.height > 0 {
+                        let r = size.width / size.height
+                        if measuredRatio == nil || abs((measuredRatio ?? 0) - r) > 0.02 {
+                            measuredRatio = r
+                        }
+                    }
+                }
+            )
+            .clipped()
+            .overlay {
+                GeometryReader { geo in
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            MediaPresenter.shared.openGallery(
+                                urls: allURLs,
+                                index: 0,
+                                sourceFrame: geo.frame(in: .global),
+                                cornerRadius: 12
+                            )
+                        }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 }
 

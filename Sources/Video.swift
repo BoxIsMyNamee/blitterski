@@ -680,6 +680,7 @@ struct PlayerLayerView: UIViewRepresentable {
 struct MuteButton: View {
     @ObservedObject private var prefs = VideoPrefs.shared
     var size: CGFloat = 32
+    var sliderDown: Bool = false
     var onInteract: (() -> Void)? = nil
 
     @State private var showSlider = false
@@ -711,7 +712,7 @@ struct MuteButton: View {
                 openSlider()
             }
         )
-        .overlay(alignment: .bottom) {
+        .overlay(alignment: sliderDown ? .top : .bottom) {
             if showSlider {
                 VerticalVolumeSlider(
                     volume: prefs.muted ? 0 : prefs.volume,
@@ -729,8 +730,8 @@ struct MuteButton: View {
                         onInteract?()
                     }
                 )
-                .offset(y: -(size + 8))
-                .transition(.scale(scale: 0.85, anchor: .bottom).combined(with: .opacity))
+                .offset(y: sliderDown ? (size + 8) : -(size + 8))
+                .transition(.scale(scale: 0.85, anchor: sliderDown ? .top : .bottom).combined(with: .opacity))
             }
         }
         .onDisappear {
@@ -829,34 +830,31 @@ struct CaptionsButton: View {
     @EnvironmentObject var store: FeedStore
     var size: CGFloat = 32
 
+    private var hasSubtitles: Bool {
+        !(subs.cuesByURL[video.url] ?? []).isEmpty
+    }
+
     var body: some View {
-        let loading = subs.loadingURLs.contains(video.url)
-        Button {
-            if !prefs.captionsEnabled && !Translator.shared.hasGeminiKey {
-                store.toast = "Add your Gemini API key in Settings → Translation for subtitles"
-                return
-            }
-            prefs.captionsEnabled.toggle()
-            if prefs.captionsEnabled {
-                subs.ensureSubtitles(for: video)
-            }
-        } label: {
-            Group {
-                if loading && prefs.captionsEnabled {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(.white)
-                } else {
-                    Image(systemName: prefs.captionsEnabled ? "captions.bubble.fill" : "captions.bubble")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(prefs.captionsEnabled ? Color.yellow : Color.white)
+        if hasSubtitles {
+            Button {
+                if !prefs.captionsEnabled && !Translator.shared.hasGeminiKey {
+                    store.toast = "Add your Gemini API key in Settings → Translation for subtitles"
+                    return
                 }
+                prefs.captionsEnabled.toggle()
+                if prefs.captionsEnabled {
+                    subs.ensureSubtitles(for: video)
+                }
+            } label: {
+                Image(systemName: prefs.captionsEnabled ? "captions.bubble.fill" : "captions.bubble")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(prefs.captionsEnabled ? Color.yellow : Color.white)
+                    .frame(width: size, height: size)
+                    .background(Color.black.opacity(0.6), in: Circle())
             }
-            .frame(width: size, height: size)
-            .background(Color.black.opacity(0.6), in: Circle())
+            .buttonStyle(.plain)
+            .accessibilityLabel(prefs.captionsEnabled ? "Hide subtitles" : "Show subtitles")
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(prefs.captionsEnabled ? "Hide subtitles" : "Show subtitles")
     }
 }
 
@@ -871,12 +869,13 @@ private struct SubtitleOverlay: View {
         if prefs.captionsEnabled, !video.gif,
            let line = subs.activeText(for: video.url, at: currentTime) {
             Text(line)
-                .font(compact ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+                .font(compact ? .subheadline.weight(.semibold) : .headline.weight(.semibold))
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.center)
-                .padding(.horizontal, 10).padding(.vertical, 5)
-                .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
-                .padding(.horizontal, 12)
+                .fixedSize(horizontal: false, vertical: true)
+                .shadow(color: .black.opacity(0.95), radius: 2.5, x: 0, y: 1)
+                .shadow(color: .black.opacity(0.85), radius: 7, x: 0, y: 2)
+                .padding(.horizontal, 14)
                 .allowsHitTesting(false)
                 .transition(.opacity)
         }
@@ -923,14 +922,13 @@ struct InlineVideo: View {
 
     private var displayRatio: CGFloat {
         let raw = video.aspectRatio ?? discoveredRatio ?? (16.0 / 9.0)
-        return min(max(raw, 0.75), 2.0)
+        return min(max(raw, 0.42), 2.2)
     }
 
     var body: some View {
         Color.black
             .frame(maxWidth: .infinity)
             .aspectRatio(displayRatio, contentMode: .fit)
-            .frame(maxHeight: 460)
             .background(
                 InlineVisibilityProbe(
                     token: token,
@@ -989,11 +987,11 @@ struct InlineVideo: View {
                         .allowsHitTesting(false)
                 }
             }
-            .overlay(alignment: .bottomTrailing) {
+            .overlay(alignment: .topTrailing) {
                 if !video.gif {
                     HStack(spacing: 6) {
                         CaptionsButton(video: video)
-                        MuteButton()
+                        MuteButton(sliderDown: true)
                     }
                     .padding(8)
                 }
@@ -1119,7 +1117,7 @@ private struct InlinePlayerLayer: View {
         .overlay(alignment: .bottom) {
             if coordinator.fullScreenURL == nil {
                 SubtitleOverlay(video: video, currentTime: model.currentTime, compact: true)
-                    .padding(.bottom, 46)
+                    .padding(.bottom, 10)
             }
         }
         .onAppear {
