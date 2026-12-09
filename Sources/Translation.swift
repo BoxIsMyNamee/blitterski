@@ -429,12 +429,25 @@ final class VideoSubtitleService: ObservableObject {
         }
     }
 
-    /// Downloads direct MP4s locally first for reliable `.m4a` audio extraction (with MP4 fallback),
-    /// or exports directly from HLS assets.
+    /// Downloads direct MP4s (or Bluesky's underlying PDS MP4 blob for HLS playlists) locally first
+    /// for reliable `.m4a` audio extraction (with MP4 fallback).
     private static func extractAudioOrMedia(from url: URL) async throws -> (Data, String) {
         let isMP4 = url.pathExtension.lowercased() == "mp4" || url.absoluteString.lowercased().contains(".mp4")
+        let downloadTarget: URL?
         if isMP4 {
-            let (tmp, _) = try await URLSession.shared.download(from: url)
+            downloadTarget = url
+        } else if let bskyBlob = await resolveBlueskyBlobURL(from: url) {
+            downloadTarget = bskyBlob
+        } else {
+            downloadTarget = nil
+        }
+
+        if let target = downloadTarget {
+            let (tmp, resp) = try await URLSession.shared.download(from: target)
+            if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                try? FileManager.default.removeItem(at: tmp)
+                throw AppError(message: "Couldn't download video for subtitles")
+            }
             let localMP4 = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
             try? FileManager.default.removeItem(at: localMP4)
             try FileManager.default.moveItem(at: tmp, to: localMP4)
@@ -452,12 +465,48 @@ final class VideoSubtitleService: ObservableObject {
         throw AppError(message: "Couldn't extract audio for subtitles")
     }
 
+    /// Resolves a Bluesky HLS URL (`https://video.bsky.app/watch/<did>/<cid>/playlist.m3u8`)
+    /// to its raw MP4 blob on the author's PDS so `AVAssetExportSession` can extract audio reliably.
+    private static func resolveBlueskyBlobURL(from url: URL) async -> URL? {
+        guard url.host?.lowercased() == "video.bsky.app" else { return nil }
+        let parts = url.pathComponents.filter { $0 != "/" }
+        guard parts.count >= 3, parts[0] == "watch" else { return nil }
+        let did = parts[1]
+        let cid = parts[2]
+        guard did.hasPrefix("did:"), !cid.isEmpty else { return nil }
+
+        var pds = "https://bsky.social"
+        if did.hasPrefix("did:plc:"), let plcURL = URL(string: "https://plc.directory/\(did)") {
+            var req = URLRequest(url: plcURL)
+            req.timeoutInterval = 8
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               (resp as? HTTPURLResponse)?.statusCode == 200,
+               let doc = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let services = doc["service"] as? [[String: Any]],
+               let ep = services.first(where: { ($0["id"] as? String) == "#atproto_pds" || ($0["type"] as? String) == "AtprotoPersonalDataServer" })?["serviceEndpoint"] as? String,
+               !ep.isEmpty {
+                pds = ep.hasSuffix("/") ? String(ep.dropLast()) : ep
+            }
+        }
+
+        var comps = URLComponents(string: "\(pds)/xrpc/com.atproto.sync.getBlob")
+        comps?.queryItems = [
+            URLQueryItem(name: "did", value: did),
+            URLQueryItem(name: "cid", value: cid),
+        ]
+        return comps?.url
+    }
+
     private static func exportM4A(from asset: AVURLAsset) async -> Data? {
+        let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+        guard !audioTracks.isEmpty else { return nil }
         guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else { return nil }
         let dest = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
         exporter.outputURL = dest
         exporter.outputFileType = .m4a
-        exporter.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: 120, preferredTimescale: 600))
+        if let dur = try? await asset.load(.duration), dur.isNumeric, dur.seconds > 120 {
+            exporter.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: 120, preferredTimescale: 600))
+        }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             exporter.exportAsynchronously { cont.resume() }
         }
