@@ -237,7 +237,7 @@ struct AppleTranslationSheetModifier: ViewModifier {
     let text: String
 
     func body(content: Content) -> some View {
-        #if canImport(Translation)
+        #if canImport(Translation) && !targetEnvironment(macCatalyst)
         if #available(iOS 17.4, *) {
             content.translationPresentation(isPresented: $isPresented, text: text)
         } else {
