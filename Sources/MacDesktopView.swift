@@ -15,7 +15,8 @@ struct MacDesktopRoot: View {
         ("house", "house.fill", "Home"),
         ("magnifyingglass", "magnifyingglass", "Search"),
         ("bell", "bell.fill", "Alerts"),
-        ("person.crop.circle", "person.crop.circle.fill", "Settings"),
+        ("person.crop.circle", "person.crop.circle.fill", "Profile"),
+        ("gearshape", "gearshape.fill", "Settings"),
     ]
 
     var body: some View {
@@ -36,10 +37,11 @@ struct MacDesktopRoot: View {
 
                 // Center feed column with subtle left/right borders just like Bluesky & Twitter web.
                 ZStack {
-                    page(0) { HomeView(openSettings: { nav.tab = 3 }) }
+                    page(0) { HomeView(openSettings: { nav.tab = 4 }) }
                     page(1) { SearchView() }
                     page(2) { NotificationsView() }
-                    page(3) { SettingsView() }
+                    page(3) { MyProfileView(openSettings: { nav.tab = 4 }) }
+                    page(4) { SettingsView() }
                 }
                 .frame(width: centerWidth)
                 .frame(maxHeight: .infinity)
@@ -330,7 +332,7 @@ struct MacFeedTabBar: View {
                 nav.triggerScrollToTop()
             } label: {
                 ZStack {
-                    Color.primary.opacity(topHovered ? 0.08 : 0.035)
+                    (topHovered ? Color.primary.opacity(0.08) : Color.clear)
                     if topHovered {
                         Image(systemName: "chevron.up")
                             .font(.system(size: 11, weight: .semibold))
@@ -340,6 +342,7 @@ struct MacFeedTabBar: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 24)
                 .contentShape(Rectangle())
+                .animation(.easeInOut(duration: 0.15), value: topHovered)
             }
             .buttonStyle(.plain)
             .onHover { topHovered = $0 }

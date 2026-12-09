@@ -1,98 +1,122 @@
 import SwiftUI
 
 struct SettingsView: View {
+    var embedded = false
     @EnvironmentObject var store: FeedStore
     @EnvironmentObject var theme: Theme
+    @EnvironmentObject var nav: Nav
     @State private var showXLogin = false
     @State private var showBskyLogin = false
     @State private var path = NavigationPath()
 
     var body: some View {
-        NavigationStack(path: $path) {
-            List {
-                Section("Accounts") {
+        if embedded {
+            settingsList
+                .sheet(isPresented: $showXLogin) { XLoginSheet() }
+                .sheet(isPresented: $showBskyLogin) { BskyLoginSheet() }
+        } else {
+            NavigationStack(path: $path) {
+                settingsList
+                    .navigationDestination(for: PostRoute.self) { PostDetailView(route: $0).toolbar(.hidden, for: .tabBar) }
+                    .navigationDestination(for: UserProfile.self) { ProfileView(initialProfile: $0).toolbar(.hidden, for: .tabBar) }
+                    .sheet(isPresented: $showXLogin) { XLoginSheet() }
+                    .sheet(isPresented: $showBskyLogin) { BskyLoginSheet() }
+            }
+            .environment(\.openPost, { path.append($0) })
+            .environment(\.openProfile, { path.append($0) })
+            #if targetEnvironment(macCatalyst)
+            .onReceive(NotificationCenter.default.publisher(for: .macNavigateBack)) { _ in
+                if nav.tab == 4 && !path.isEmpty { path.removeLast() }
+            }
+            #endif
+        }
+    }
+
+    private var settingsList: some View {
+        List {
+            Section("Accounts") {
+                HStack {
+                    HStack(spacing: 10) {
+                        NetworkBadge(network: .x)
+                            .frame(width: 22, alignment: .center)
+                        Text(store.xConnected ? "Twitter: connected" : "Twitter")
+                    }
+                    Spacer()
+                    if store.xConnected {
+                        Button("Disconnect", role: .destructive) { Task { await store.disconnectX() } }
+                            .buttonStyle(.borderless)
+                    } else {
+                        Button("Connect") { showXLogin = true }.buttonStyle(.borderless)
+                    }
+                }
+                HStack {
+                    HStack(spacing: 10) {
+                        NetworkBadge(network: .bluesky)
+                            .frame(width: 22, alignment: .center)
+                        Text(store.bskyHandle.map { "Bluesky: @\($0)" } ?? "Bluesky")
+                    }
+                    Spacer()
+                    if store.bskyHandle != nil {
+                        Button("Sign out", role: .destructive) { Task { await store.logoutBluesky() } }
+                            .buttonStyle(.borderless)
+                    } else {
+                        Button("Sign in") { showBskyLogin = true }.buttonStyle(.borderless)
+                    }
+                }
+            }
+            Section("Feeds") {
+                NavigationLink {
+                    FeedSettingsView()
+                } label: {
+                    Label("Choose feeds", systemImage: "text.line.first.and.arrowtriangle.forward")
+                }
+                NavigationLink {
+                    BookmarksView()
+                } label: {
                     HStack {
-                        Label(store.xConnected ? "Twitter: connected" : "Twitter", systemImage: "person.crop.circle")
+                        Label("Bookmarks", systemImage: "bookmark")
                         Spacer()
-                        if store.xConnected {
-                            Button("Disconnect", role: .destructive) { Task { await store.disconnectX() } }
-                                .buttonStyle(.borderless)
-                        } else {
-                            Button("Connect") { showXLogin = true }.buttonStyle(.borderless)
-                        }
-                    }
-                    HStack {
-                        Label(store.bskyHandle.map { "Bluesky: @\($0)" } ?? "Bluesky", systemImage: "cloud")
-                        Spacer()
-                        if store.bskyHandle != nil {
-                            Button("Sign out", role: .destructive) { Task { await store.logoutBluesky() } }
-                                .buttonStyle(.borderless)
-                        } else {
-                            Button("Sign in") { showBskyLogin = true }.buttonStyle(.borderless)
-                        }
-                    }
-                }
-                Section("Feeds") {
-                    NavigationLink("Choose feeds") { FeedSettingsView() }
-                    NavigationLink {
-                        BookmarksView()
-                    } label: {
-                        HStack {
-                            Label("Bookmarks", systemImage: "bookmark")
-                            Spacer()
-                            if !store.bookmarks.isEmpty {
-                                Text("\(store.bookmarks.count)")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-                Section("Appearance") {
-                    NavigationLink {
-                        AccentPickerView()
-                    } label: {
-                        HStack {
-                            Text("Accent color")
-                            Spacer()
-                            Circle().fill(theme.accent).frame(width: 22, height: 22)
-                        }
-                    }
-                }
-                Section("Translation") {
-                    NavigationLink {
-                        TranslationSettingsView()
-                    } label: {
-                        HStack {
-                            Label("Translate posts", systemImage: "translate")
-                            Spacer()
-                            Text(Translator.shared.hasGeminiKey ? "Gemini" : "Apple")
+                        if !store.bookmarks.isEmpty {
+                            Text("\(store.bookmarks.count)")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
                     }
                 }
-                #if targetEnvironment(macCatalyst)
-                MacUpdatesSection()
-                #endif
-                Section("About") {
-                    Text("Personal client. Not affiliated with or endorsed by Twitter/X or Bluesky.")
-                        .font(.footnote).foregroundStyle(.secondary)
+            }
+            Section("Appearance") {
+                NavigationLink {
+                    AccentPickerView()
+                } label: {
+                    HStack {
+                        Text("Accent color")
+                        Spacer()
+                        Circle().fill(theme.accent).frame(width: 22, height: 22)
+                    }
                 }
             }
-            .navigationTitle("Settings")
-            .navigationDestination(for: PostRoute.self) { PostDetailView(route: $0).toolbar(.hidden, for: .tabBar) }
-            .navigationDestination(for: UserProfile.self) { ProfileView(initialProfile: $0).toolbar(.hidden, for: .tabBar) }
-            .sheet(isPresented: $showXLogin) { XLoginSheet() }
-            .sheet(isPresented: $showBskyLogin) { BskyLoginSheet() }
+            Section("Translation") {
+                NavigationLink {
+                    TranslationSettingsView()
+                } label: {
+                    HStack {
+                        Label("Translate posts", systemImage: "translate")
+                        Spacer()
+                        Text(Translator.shared.hasGeminiKey ? "Gemini" : "Apple")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            #if targetEnvironment(macCatalyst)
+            MacUpdatesSection()
+            #endif
+            Section("About") {
+                Text("Personal client. Not affiliated with or endorsed by Twitter/X or Bluesky.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
         }
-        .environment(\.openPost, { path.append($0) })
-        .environment(\.openProfile, { path.append($0) })
-        #if targetEnvironment(macCatalyst)
-        .onReceive(NotificationCenter.default.publisher(for: .macNavigateBack)) { _ in
-            if !path.isEmpty { path.removeLast() }
-        }
-        #endif
+        .navigationTitle("Settings")
     }
 }
 

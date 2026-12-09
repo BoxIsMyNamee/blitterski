@@ -53,10 +53,14 @@ struct TwitterApp: App {
                     NotificationCenter.default.post(name: .macSelectTab, object: 2)
                 }
                 .keyboardShortcut("3", modifiers: .command)
-                Button("Me") {
+                Button("Profile") {
                     NotificationCenter.default.post(name: .macSelectTab, object: 3)
                 }
                 .keyboardShortcut("4", modifiers: .command)
+                Button("Settings") {
+                    NotificationCenter.default.post(name: .macSelectTab, object: 4)
+                }
+                .keyboardShortcut("5", modifiers: .command)
             }
         }
         #endif
@@ -137,7 +141,7 @@ struct RootView: View {
             page(0) { HomeView(openSettings: { nav.tab = 3 }) }
             page(1) { SearchView() }
             page(2) { NotificationsView() }
-            page(3) { SettingsView().safeAreaInset(edge: .bottom) { Color.clear.frame(height: 84) } }
+            page(3) { MyProfileView() }
         }
         .overlay(alignment: .bottom) { FloatingBars() }
     }
@@ -160,8 +164,8 @@ struct NativeRoot: View {
                 .tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(1)
             NotificationsView()
                 .tabItem { Label("Alerts", systemImage: "bell.fill") }.tag(2)
-            SettingsView()
-                .tabItem { Label("Me", systemImage: "person.crop.circle.fill") }.tag(3)
+            MyProfileView()
+                .tabItem { Label("Profile", systemImage: "person.crop.circle.fill") }.tag(3)
         }
         .tabViewBottomAccessory(isEnabled: nav.tab == 0 && !nav.hideBars) { FeedAccessory() }
     }

@@ -7,6 +7,91 @@ private enum ProfileTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Dedicated Profile tab showing the user's personal Bluesky profile (never Twitter).
+/// On iOS, includes a Settings gear button in the upper-right corner.
+struct MyProfileView: View {
+    var openSettings: (() -> Void)? = nil
+    @EnvironmentObject var store: FeedStore
+    @EnvironmentObject var nav: Nav
+    @EnvironmentObject var theme: Theme
+    @State private var path = NavigationPath()
+
+    private struct SettingsRoute: Hashable {}
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            Group {
+                if let handle = store.bskyHandle, !handle.isEmpty {
+                    let me = UserProfile(
+                        id: "bsky:\(handle.lowercased())",
+                        network: .bluesky,
+                        handle: handle,
+                        name: "@\(handle)",
+                        avatarURL: nil
+                    )
+                    ProfileView(initialProfile: me)
+                        .safeAreaInset(edge: .bottom) {
+                            #if !targetEnvironment(macCatalyst)
+                            Color.clear.frame(height: nav.bottomInset > 0 ? 84 : 0)
+                            #endif
+                        }
+                } else {
+                    VStack(spacing: 12) {
+                        Image("BlueskyLogo")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 40, height: 40)
+                        Text("Sign in to Bluesky to view your profile.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button("Open Settings") {
+                            if let openSettings {
+                                openSettings()
+                            } else {
+                                path.append(SettingsRoute())
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .navigationTitle("Profile")
+                    .navigationBarTitleDisplayMode(.inline)
+                }
+            }
+            #if !targetEnvironment(macCatalyst)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        path.append(SettingsRoute())
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 17, weight: .medium))
+                    }
+                    .accessibilityLabel("Settings")
+                }
+            }
+            #endif
+            .navigationDestination(for: PostRoute.self) { PostDetailView(route: $0).toolbar(.hidden, for: .tabBar) }
+            .navigationDestination(for: UserProfile.self) { ProfileView(initialProfile: $0).toolbar(.hidden, for: .tabBar) }
+            .navigationDestination(for: SettingsRoute.self) { _ in SettingsView(embedded: true).toolbar(.hidden, for: .tabBar) }
+        }
+        .environment(\.openPost, { path.append($0) })
+        .environment(\.openProfile, { path.append($0) })
+        .onChange(of: path.count) { count in if nav.tab == 3 { nav.hideBars = count > 0 } }
+        .onChange(of: nav.tab) { t in if t == 3 { nav.hideBars = !path.isEmpty } }
+        .onChange(of: nav.scrollToTop) { _ in
+            if nav.tab == 3 && !path.isEmpty { path = NavigationPath() }
+        }
+        #if targetEnvironment(macCatalyst)
+        .onReceive(NotificationCenter.default.publisher(for: .macNavigateBack)) { _ in
+            if nav.tab == 3 && !path.isEmpty { path.removeLast() }
+        }
+        #endif
+    }
+}
+
 /// Full-featured profile screen for a Twitter or Bluesky account:
 /// edge-to-edge tappable banner, overlapping ringed tappable PFP (both expand in-place to full-res),
 /// bio with links, follower/following/post stats, and Posts / Replies / Media tabs.
