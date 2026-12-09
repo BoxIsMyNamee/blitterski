@@ -1178,6 +1178,7 @@ struct VideoViewer: View {
     @State private var dragY: CGFloat = 0
     @State private var note: String?
     @State private var saving = false
+    @State private var restoreMutedOnDismiss = false
     @Environment(\.dismiss) private var envDismiss
 
     private var chromeVisible: Bool { expanded && showControls && dragY == 0 }
@@ -1265,6 +1266,11 @@ struct VideoViewer: View {
             if VideoCoordinator.shared.inAppPiP?.video.url == video.url {
                 VideoCoordinator.shared.inAppPiP = nil
             }
+            if !video.gif && prefs.muted {
+                restoreMutedOnDismiss = true
+                if prefs.volume <= 0.01 { prefs.volume = 0.5 }
+                prefs.muted = false
+            }
             model.player.preventsDisplaySleepDuringVideoPlayback = true
             // iOS requires the .playback audio session to be active before swiping home
             // in order for automatic Picture-in-Picture to engage.
@@ -1288,6 +1294,10 @@ struct VideoViewer: View {
             }
             let handedOffToInAppPiP = VideoCoordinator.shared.inAppPiP?.video.url == video.url
             if !model.isPiPActive && !handedOffToInAppPiP {
+                if restoreMutedOnDismiss {
+                    restoreMutedOnDismiss = false
+                    prefs.muted = true
+                }
                 model.setAutoPiP(false)
                 VideoPrefs.shared.applySession()
                 if !keepPlayingOnDismiss {
@@ -1312,6 +1322,10 @@ struct VideoViewer: View {
         if immediate {
             if let onDismiss { onDismiss() } else { envDismiss() }
             return
+        }
+        if restoreMutedOnDismiss && !model.isPiPActive {
+            restoreMutedOnDismiss = false
+            prefs.muted = true
         }
         withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
             expanded = false
@@ -1416,39 +1430,6 @@ struct VideoViewer: View {
     private var topBar: some View {
         HStack(spacing: 10) {
             Spacer()
-            if !video.gif {
-                Button {
-                    // Tapping the PiP button pops into the floating in-app corner mini-player
-                    // so you can keep scrolling the app while watching.
-                    VideoCoordinator.shared.inAppPiP = InAppPiPItem(video: video, model: model)
-                    close(immediate: true)
-                } label: {
-                    Image(systemName: "pip.enter")
-                        .font(.headline)
-                        .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
-                        .background(Color.black.opacity(0.55), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Mini player")
-            }
-            if video.savable {
-                Button { Task { await save() } } label: {
-                    Group {
-                        if saving {
-                            ProgressView().tint(.white)
-                        } else {
-                            Image(systemName: "square.and.arrow.down")
-                                .font(.headline)
-                                .foregroundStyle(.white)
-                        }
-                    }
-                    .frame(width: 40, height: 40)
-                    .background(Color.black.opacity(0.55), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .disabled(saving)
-            }
             Button { close() } label: {
                 Image(systemName: "xmark")
                     .font(.headline)
@@ -1467,6 +1448,25 @@ struct VideoViewer: View {
         )
     }
 
+    private var saveButton: some View {
+        Button { Task { await save() } } label: {
+            Group {
+                if saving {
+                    ProgressView().controlSize(.small).tint(.white)
+                } else {
+                    Image(systemName: "square.and.arrow.down")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+            }
+            .frame(width: 34, height: 34)
+            .background(Color.black.opacity(0.55), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(saving)
+        .accessibilityLabel("Save to Photos")
+    }
+
     private var bottomBar: some View {
         VStack(spacing: 10) {
             if video.gif {
@@ -1477,6 +1477,7 @@ struct VideoViewer: View {
                         .padding(.horizontal, 9).padding(.vertical, 4)
                         .background(Color.black.opacity(0.6), in: Capsule())
                     Spacer()
+                    if video.savable { saveButton }
                 }
             } else {
                 if model.duration > 0 {
@@ -1517,6 +1518,23 @@ struct VideoViewer: View {
                     }
 
                     Spacer()
+
+                    Button {
+                        // Tapping the PiP button pops into the floating in-app corner mini-player
+                        // so you can keep scrolling the app while watching.
+                        VideoCoordinator.shared.inAppPiP = InAppPiPItem(video: video, model: model)
+                        close(immediate: true)
+                    } label: {
+                        Image(systemName: "pip.enter")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(Color.black.opacity(0.55), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Mini player")
+
+                    if video.savable { saveButton }
 
                     CaptionsButton(video: video, size: 34)
                     MuteButton(size: 34) { scheduleHide() }
