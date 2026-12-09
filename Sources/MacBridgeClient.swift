@@ -242,19 +242,35 @@ final class MacSwipeBus {
     }
 
     private func findActiveVerticalScrollView(in root: UIView) -> UIScrollView? {
-        var candidates: [(UIScrollView, CGFloat)] = []
+        // First ask UIKit which view is frontmost in the center column (handles pushed NavigationStack screens).
+        let probeYs: [CGFloat] = [root.bounds.midY, root.bounds.height * 0.65, root.bounds.height * 0.35]
+        for y in probeYs {
+            var cur = root.hitTest(CGPoint(x: root.bounds.midX, y: y), with: nil)
+            while let v = cur {
+                if let sv = v as? UIScrollView,
+                   sv.isScrollEnabled,
+                   sv.bounds.width >= 260,
+                   sv.bounds.height >= 200,
+                   sv.contentSize.height > sv.bounds.height + 1 {
+                    return sv
+                }
+                cur = v.superview
+            }
+        }
+        // Fallback: pick the frontmost (last in z-order) visible vertical scroll view.
+        var candidates: [UIScrollView] = []
         collectVerticalScrollViews(in: root, into: &candidates)
-        return candidates.max(by: { $0.1 < $1.1 })?.0
+        return candidates.last
     }
 
-    private func collectVerticalScrollViews(in view: UIView, into out: inout [(UIScrollView, CGFloat)]) {
+    private func collectVerticalScrollViews(in view: UIView, into out: inout [UIScrollView]) {
         guard !view.isHidden, view.alpha > 0.01 else { return }
         if let sv = view as? UIScrollView,
            sv.isScrollEnabled,
            sv.bounds.width >= 260,
            sv.bounds.height >= 200,
            sv.contentSize.height > sv.bounds.height + 1 {
-            out.append((sv, sv.bounds.width * sv.bounds.height))
+            out.append(sv)
         }
         for sub in view.subviews {
             collectVerticalScrollViews(in: sub, into: &out)
