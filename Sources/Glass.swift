@@ -132,7 +132,8 @@ struct FloatingBars: View {
 
 // MARK: - Swipe row
 
-/// Light-touch swipe: a short pull to the left reveals Like and registers on release.
+/// Light-touch swipe: on iOS a short pull to the left reveals Like and registers on release;
+/// on macOS a 3-finger left swipe over the hovered row drives the same reveal and like action.
 /// Right-swipes are ignored so iOS back-swipe / page-dismissal gestures always work freely.
 struct SwipeRow<Content: View>: View {
     let liked: Bool
@@ -141,17 +142,64 @@ struct SwipeRow<Content: View>: View {
 
     @State private var dx: CGFloat = 0
     @State private var armed = false
+    #if targetEnvironment(macCatalyst)
+    @State private var rowID = UUID()
+    #endif
 
     private let trigger: CGFloat = 40
 
     var body: some View {
-        content()
+        let base = content()
             .background(Color(.systemBackground))
             .offset(x: dx)
             .background(alignment: .trailing) { if dx < 0 { reveal } }
+            .onDisappear {
+                dx = 0
+                armed = false
+                #if targetEnvironment(macCatalyst)
+                MacSwipeBus.shared.unregister(id: rowID)
+                #endif
+            }
+
+        #if targetEnvironment(macCatalyst)
+        base
+            .onHover { hovering in
+                registerMacHandler()
+                MacSwipeBus.shared.setHovered(id: rowID, hovering: hovering)
+            }
+            .onChange(of: liked) { _ in
+                registerMacHandler()
+            }
+        #else
+        base
             .background(SwipeCatcher(onChange: change, onEnd: end))
-            .onDisappear { dx = 0; armed = false }
+        #endif
     }
+
+    #if targetEnvironment(macCatalyst)
+    private func registerMacHandler() {
+        MacSwipeBus.shared.register(
+            id: rowID,
+            handler: .init(
+                onChange: change,
+                onEnd: end,
+                onDiscreteSwipe: discreteSwipe
+            )
+        )
+    }
+
+    private func discreteSwipe() {
+        withAnimation(.easeOut(duration: 0.12)) {
+            dx = -(trigger + 8)
+        }
+        armed = true
+        MacSwipeBus.shared.performHaptic()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            end(false)
+        }
+    }
+    #endif
 
     private func change(_ t: CGFloat) {
         let clamped = min(t, 0)
@@ -161,7 +209,13 @@ struct SwipeRow<Content: View>: View {
         let now = a >= trigger
         if now != armed {
             armed = now
-            if now { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+            if now {
+                #if targetEnvironment(macCatalyst)
+                MacSwipeBus.shared.performHaptic()
+                #else
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                #endif
+            }
         }
     }
 

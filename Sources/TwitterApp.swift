@@ -1,5 +1,13 @@
 import SwiftUI
 
+#if targetEnvironment(macCatalyst)
+extension Notification.Name {
+    static let macCompose = Notification.Name("blitterski.mac.compose")
+    static let macRefresh = Notification.Name("blitterski.mac.refresh")
+    static let macSelectTab = Notification.Name("blitterski.mac.selectTab")
+}
+#endif
+
 @main
 struct TwitterApp: App {
     @StateObject private var store = FeedStore()
@@ -14,13 +22,49 @@ struct TwitterApp: App {
                 .environmentObject(theme)
                 .tint(theme.accent)
                 .task { await store.bootstrap() }
+                #if targetEnvironment(macCatalyst)
+                .onAppear { MacSwipeBus.shared.start() }
+                #endif
         }
+        #if targetEnvironment(macCatalyst)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Post") {
+                    NotificationCenter.default.post(name: .macCompose, object: nil)
+                }
+                .keyboardShortcut("n", modifiers: .command)
+            }
+            CommandMenu("Navigation") {
+                Button("Refresh Feed") {
+                    NotificationCenter.default.post(name: .macRefresh, object: nil)
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                Divider()
+                Button("Home") {
+                    NotificationCenter.default.post(name: .macSelectTab, object: 0)
+                }
+                .keyboardShortcut("1", modifiers: .command)
+                Button("Search") {
+                    NotificationCenter.default.post(name: .macSelectTab, object: 1)
+                }
+                .keyboardShortcut("2", modifiers: .command)
+                Button("Alerts") {
+                    NotificationCenter.default.post(name: .macSelectTab, object: 2)
+                }
+                .keyboardShortcut("3", modifiers: .command)
+                Button("Me") {
+                    NotificationCenter.default.post(name: .macSelectTab, object: 3)
+                }
+                .keyboardShortcut("4", modifiers: .command)
+            }
+        }
+        #endif
     }
 }
 
 /// iOS 26.1+: the system TabView, which gives the real Liquid Glass tab bar (with the sliding
 /// lens on the selected tab), plus the feed switcher as its bottom accessory.
-/// Older iOS: custom floating bars.
+/// Older iOS & macOS: custom floating bars.
 struct RootView: View {
     @EnvironmentObject var store: FeedStore
     @StateObject private var nav = Nav()
@@ -34,6 +78,23 @@ struct RootView: View {
                 guard p == .active, let f = config.shown.first(where: { $0.id == nav.feed }) else { return }
                 Task { await store.refreshIfStale(f) }
             }
+            #if targetEnvironment(macCatalyst)
+            .onReceive(NotificationCenter.default.publisher(for: .macCompose)) { _ in
+                nav.showCompose = true
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .macRefresh)) { _ in
+                guard let f = config.shown.first(where: { $0.id == nav.feed }) else { return }
+                Task { await store.refresh(f) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .macSelectTab)) { note in
+                guard let tab = note.object as? Int else { return }
+                if nav.tab == tab {
+                    nav.triggerScrollToTop()
+                } else {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { nav.tab = tab }
+                }
+            }
+            #endif
             .sheet(isPresented: $nav.showCompose) { ComposeView() }
             .overlay { InAppPiPOverlay() }
             .overlay { MediaOverlayHost() }
@@ -57,7 +118,7 @@ struct RootView: View {
     }
 
     @ViewBuilder private var content: some View {
-        #if compiler(>=6.2)
+        #if compiler(>=6.2) && !targetEnvironment(macCatalyst)
         if #available(iOS 26.1, *) {
             NativeRoot().onAppear { nav.bottomInset = 0 }
         } else {
@@ -83,7 +144,7 @@ struct RootView: View {
     }
 }
 
-#if compiler(>=6.2)
+#if compiler(>=6.2) && !targetEnvironment(macCatalyst)
 @available(iOS 26.1, *)
 struct NativeRoot: View {
     @EnvironmentObject var nav: Nav

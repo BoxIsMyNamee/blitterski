@@ -51,18 +51,60 @@ jobs:
           zip -qr Twitter.ipa Payload
           ls -la Twitter.ipa
 
+      - name: Build macOS (.app)
+        run: |
+          set -o pipefail
+          VERSION="1.0.${{ github.run_number }}"
+          xcodebuild \
+            -project TwitterApp.xcodeproj \
+            -scheme TwitterMac \
+            -configuration Release \
+            -destination 'generic/platform=macOS,variant=Mac Catalyst' \
+            -derivedDataPath build-mac \
+            MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO DEVELOPMENT_TEAM="" \
+            build 2>&1 | tee build-mac.log || {
+              grep -E "error:" build-mac.log | sort -u | head -15 | while read -r l; do echo "::error::$l"; done
+              exit 1
+            }
+
+      - name: Package macOS DMG
+        run: |
+          VERSION="1.0.${{ github.run_number }}"
+          APP_PATH="build-mac/Build/Products/Release-maccatalyst/Blitterski.app"
+          test -d "$APP_PATH"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP_PATH/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" "$APP_PATH/Contents/Info.plist"
+          # Ad-hoc sign deeply so Apple Silicon Macs can launch without a paid Developer ID.
+          codesign --force --deep --sign - "$APP_PATH"
+          rm -rf dmg-root Blitterski-macOS.dmg
+          mkdir -p dmg-root
+          cp -R "$APP_PATH" dmg-root/
+          ln -s /Applications dmg-root/Applications
+          hdiutil create -volname "Blitterski" -srcfolder dmg-root -ov -format UDZO Blitterski-macOS.dmg
+          ls -la Blitterski-macOS.dmg
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: Twitter-ipa
           path: Twitter.ipa
 
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Blitterski-macOS-dmg
+          path: Blitterski-macOS.dmg
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
           name: Build ${{ github.run_number }} (v1.0.${{ github.run_number }})
-          files: Twitter.ipa
+          files: |
+            Twitter.ipa
+            Blitterski-macOS.dmg
 
       - name: Update source.json
         run: |
