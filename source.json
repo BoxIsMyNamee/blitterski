@@ -7,12 +7,12 @@
       "name": "Blitterski",
       "bundleIdentifier": "com.boxismynamee.twitterclient",
       "developerName": "BoxIsMyNamee",
-      "version": "1.0.58",
+      "version": "1.0.59",
       "versionDate": "2026-12-09",
       "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
       "localizedDescription": "Personal Twitter & Bluesky timeline client.",
       "iconURL": "https://raw.githubusercontent.com/BoxIsMyNamee/blitterski/main/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
-      "size": 2455783
+      "size": 2459191
     }
   ],
   "news": []
