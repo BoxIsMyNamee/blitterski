@@ -543,12 +543,20 @@ struct RichText: View {
 
 struct QuoteCard: View {
     let quote: QuotedPost
+    @Environment(\.openPost) private var openPost
 
     var body: some View {
-        if quote.id.isEmpty { card } else {
-            // Tapping the quoted post opens it as its own post.
-            NavigationLink(value: PostRoute(postID: quote.id, focusReply: false)) { card }
-                .buttonStyle(.plain)
+        if quote.id.isEmpty {
+            card
+        } else {
+            // Tapping strictly inside the quoted post card opens the quoted post without hijacking outer row taps.
+            Button {
+                openPost(PostRoute(postID: quote.id, focusReply: false))
+            } label: {
+                card
+                    .contentShape(RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
         }
     }
 
