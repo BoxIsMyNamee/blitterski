@@ -380,7 +380,12 @@ final class FeedStore: ObservableObject {
             var errors: [Error] = []
             var xlists: [[Post]] = []
             for op in xOps {
-                let (p, e) = await fetchOptionalX(op, more: more)
+                var (p, e) = await fetchOptionalX(op, more: more)
+                if p.isEmpty && more && xConnected {
+                    // If X's hidden scroll returned nothing, do a fresh reload so tweets don't disappear.
+                    let retry = await fetchOptionalX(op, more: false)
+                    if !retry.0.isEmpty { p = retry.0; e = nil }
+                }
                 xlists.append(p)
                 if let e { errors.append(e) }
             }
@@ -393,7 +398,12 @@ final class FeedStore: ObservableObject {
             let longest = xlists.map(\.count).max() ?? 0
             for i in 0..<longest { for l in xlists where i < l.count { xs.append(l[i]) } }
             let cleanX = Self.unique(xs).filter { !$0.isReply }
-            let cleanB = Self.unique(blist).filter { !$0.isReply }.shuffled()
+            var cleanB = Self.unique(blist).filter { !$0.isReply }.shuffled()
+            // Keep each Combined page balanced (~1:1) instead of appending a 50+ Bluesky-only tail
+            // when Bluesky returns many more posts per page than Twitter.
+            if !cleanX.isEmpty && cleanB.count > cleanX.count + 2 {
+                cleanB = Array(cleanB.prefix(cleanX.count + 2))
+            }
             let merged = Self.mix(cleanX, cleanB)
             if merged.isEmpty, let e = errors.first { throw e }
             let enc = (try? JSONEncoder().encode(newCursors)).flatMap { String(data: $0, encoding: .utf8) }

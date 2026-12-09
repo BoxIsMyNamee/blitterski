@@ -27,7 +27,7 @@ final class AsyncLock {
 /// X's own JS fetches. X's code handles signing, query ids, feature flags and headers.
 /// Cookies come from the same default data store the login webview used.
 @MainActor
-final class XWebSource: NSObject, WKScriptMessageHandler {
+final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     private let webView: WKWebView
     private let lock = AsyncLock()
     private var wanted: XOp = .following
@@ -80,6 +80,7 @@ final class XWebSource: NSObject, WKScriptMessageHandler {
         webView.alpha = 0.01
         webView.isUserInteractionEnabled = false
         super.init()
+        webView.navigationDelegate = self
         ucc.add(WeakHandler(self), name: "xcapture")
 
         // The hidden timeline webview only needs GraphQL JSON, not images/videos/fonts.
@@ -92,6 +93,10 @@ final class XWebSource: NSObject, WKScriptMessageHandler {
                 self?.webView.configuration.userContentController.add(list)
             }
         }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        currentOp = nil
     }
 
     private static let blockMediaRules = """
@@ -117,47 +122,67 @@ final class XWebSource: NSObject, WKScriptMessageHandler {
     }
 
     /// Fetch a page of posts. `loadMore` scrolls the hidden page to make X request the next page.
+    /// If X's hidden infinite scroll stalls or the WebContent process died, automatically reloads x.com/home.
     func fetch(_ op: XOp, loadMore: Bool) async throws -> [Post] {
         await lock.acquire()
         defer { lock.release() }
         attach()
         await XSession.ensureCookies()
         wanted = op
-        let reload = !loadMore || currentOp != op
+        let host = webView.url?.host?.lowercased() ?? ""
+        let initialReload = !loadMore || currentOp != op || !host.hasSuffix("x.com")
         let token = UUID()
 
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[Post], Error>) in
             pending = cont
             pendingToken = token
             triedTab = false
-            if reload {
+            if initialReload {
                 webView.load(URLRequest(url: URL(string: "https://x.com/home")!))
             } else {
                 webView.evaluateJavaScript("window.scrollTo(0, document.body.scrollHeight);", completionHandler: nil)
             }
             Task { @MainActor [weak self] in
-                // X's infinite scroll sometimes ignores a single scroll; nudge it again while we wait.
+                var isReloading = initialReload
+                // X's infinite scroll sometimes ignores a single scroll or stalls after several pages;
+                // nudge it first, then auto-reload x.com/home if scrolling stops triggering GraphQL.
                 for i in 0..<7 {
                     try? await Task.sleep(nanoseconds: 4_000_000_000)
                     guard let self, self.pendingToken == token, self.pending != nil else { return }
                     let path = self.webView.url?.path.lowercased() ?? ""
                     if path.contains("/login") || path.contains("/i/flow/login") {
+                        self.currentOp = nil
                         if let p = self.pending {
                             self.pending = nil
                             p.resume(throwing: XError.notLoggedIn)
                         }
                         return
                     }
-                    if reload && (!self.triedTab || i == 2) {
-                        self.triedTab = true
-                        self.clickTab(self.wanted)
-                    } else if !reload && i < 5 {
-                        self.webView.evaluateJavaScript(
-                            "window.scrollBy(0, -400); setTimeout(()=>window.scrollTo(0, document.body.scrollHeight), 200);",
-                            completionHandler: nil)
+                    if isReloading {
+                        if !self.triedTab || i == 2 || i == 4 {
+                            self.triedTab = true
+                            self.clickTab(self.wanted)
+                        }
+                    } else if i < 2 {
+                        self.webView.evaluateJavaScript("""
+                        (function(){
+                          const retry = Array.from(document.querySelectorAll('[role="button"], button'))
+                            .find(b => /retry|try again/i.test(b.innerText || ''));
+                          if (retry) retry.click();
+                          window.scrollBy(0, -600);
+                          setTimeout(() => window.scrollTo(0, document.body.scrollHeight), 250);
+                        })();
+                        """, completionHandler: nil)
+                    } else if i == 2 {
+                        // Infinite scroll stalled after 3 tries: reload x.com/home fresh so tweets recover.
+                        isReloading = true
+                        self.currentOp = nil
+                        self.triedTab = false
+                        self.webView.load(URLRequest(url: URL(string: "https://x.com/home")!))
                     }
                 }
                 if let self, self.pendingToken == token, let p = self.pending {
+                    self.currentOp = nil
                     self.pending = nil
                     p.resume(throwing: XError.timeout)
                 }
