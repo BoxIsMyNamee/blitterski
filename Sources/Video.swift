@@ -121,9 +121,14 @@ final class VideoCoordinator: ObservableObject {
         })
         observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                self?.appActive = true
-                self?.syncEvalTimer()
-                self?.evaluateActiveInline()
+                guard let self else { return }
+                self.appActive = true
+                if let pip = self.pipModel, pip.isPiPActive {
+                    // Smoothly animate system PiP back into its original in-app player when returning to the app.
+                    pip.stopPiP()
+                }
+                self.syncEvalTimer()
+                self.evaluateActiveInline()
             }
         })
     }
@@ -574,6 +579,12 @@ final class VideoPlayerModel: ObservableObject {
         pipController?.canStartPictureInPictureAutomaticallyFromInline = enabled
     }
 
+    func stopPiP() {
+        if let ctrl = pipController, ctrl.isPictureInPictureActive {
+            ctrl.stopPictureInPicture()
+        }
+    }
+
     func togglePiP() {
         guard let ctrl = pipController else { return }
         if ctrl.isPictureInPictureActive {
@@ -603,11 +614,28 @@ final class VideoPlayerModel: ObservableObject {
             }
         }
 
+        func pictureInPictureController(
+            _ pictureInPictureController: AVPictureInPictureController,
+            failedToStartPictureInPictureWithError error: Error
+        ) {
+            Task { @MainActor [weak model] in
+                model?.isPiPActive = false
+                if VideoCoordinator.shared.pipModel === model {
+                    VideoCoordinator.shared.pipModel = nil
+                }
+            }
+        }
+
         func pictureInPictureControllerDidStopPictureInPicture(_ c: AVPictureInPictureController) {
             Task { @MainActor [weak model] in
                 model?.isPiPActive = false
                 if VideoCoordinator.shared.pipModel === model {
                     VideoCoordinator.shared.pipModel = nil
+                }
+                if VideoCoordinator.shared.fullScreenURL == nil {
+                    // Viewer was already dismissed while PiP was finishing; restore inline feed playback cleanly.
+                    VideoPrefs.shared.applySession()
+                    VideoCoordinator.shared.evaluateActiveInline()
                 }
             }
         }
@@ -1332,7 +1360,10 @@ struct VideoViewer: View {
                 VideoCoordinator.shared.fullScreenURL = nil
             }
             let handedOffToInAppPiP = VideoCoordinator.shared.inAppPiP?.video.url == video.url
-            if !model.isPiPActive && !handedOffToInAppPiP {
+            if !handedOffToInAppPiP {
+                if model.isPiPActive {
+                    model.stopPiP()
+                }
                 if restoreMutedOnDismiss {
                     restoreMutedOnDismiss = false
                     prefs.muted = true
@@ -1342,6 +1373,7 @@ struct VideoViewer: View {
                 if !keepPlayingOnDismiss {
                     model.releasePlayback(owner: viewerOwnerID)
                 }
+                VideoCoordinator.shared.evaluateActiveInline()
             }
         }
         .onChange(of: coordinator.appActive) { active in
@@ -1358,11 +1390,15 @@ struct VideoViewer: View {
     private func close(immediate: Bool = false) {
         guard !closing else { return }
         closing = true
+        if model.isPiPActive {
+            model.stopPiP()
+        }
+        model.setAutoPiP(false)
         if immediate {
             if let onDismiss { onDismiss() } else { envDismiss() }
             return
         }
-        if restoreMutedOnDismiss && !model.isPiPActive {
+        if restoreMutedOnDismiss {
             restoreMutedOnDismiss = false
             prefs.muted = true
         }
