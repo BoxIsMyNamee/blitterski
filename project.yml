@@ -29,6 +29,9 @@ targets:
           - UIInterfaceOrientationPortrait
         UIBackgroundModes:
           - audio
+          - fetch
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.boxismynamee.twitterclient.bsky-notifs
         ITSAppUsesNonExemptEncryption: false
         NSPhotoLibraryAddUsageDescription: Save photos and videos from posts to your library.
         NSPhotoLibraryUsageDescription: Save photos and videos from posts to your library.

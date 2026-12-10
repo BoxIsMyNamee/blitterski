@@ -13,17 +13,20 @@ enum XSession {
     static let key = "x.credentials"
     static func load() -> XCredentials? { Secrets.load(XCredentials.self, key: key) }
 
-    /// Restores saved auth_token and ct0 cookies into the shared WebKit cookie store if iOS purged them.
+    /// Restores saved auth_token and ct0 cookies into the shared WebKit cookie store if iOS purged them
+    /// (or unconditionally when `force` is true, e.g. after restoring a backup).
     @MainActor
-    static func ensureCookies(in store: WKHTTPCookieStore = WKWebsiteDataStore.default().httpCookieStore) async {
+    static func ensureCookies(in store: WKHTTPCookieStore = WKWebsiteDataStore.default().httpCookieStore, force: Bool = false) async {
         guard let creds = load() else { return }
-        let cookies: [HTTPCookie] = await withCheckedContinuation { cont in
-            store.getAllCookies { cont.resume(returning: $0) }
+        if !force {
+            let cookies: [HTTPCookie] = await withCheckedContinuation { cont in
+                store.getAllCookies { cont.resume(returning: $0) }
+            }
+            let xs = cookies.filter { $0.domain.hasSuffix("x.com") || $0.domain.hasSuffix("twitter.com") }
+            let hasAuth = xs.contains { $0.name == "auth_token" && !$0.value.isEmpty }
+            let hasCt0 = xs.contains { $0.name == "ct0" && !$0.value.isEmpty }
+            if hasAuth && hasCt0 { return }
         }
-        let xs = cookies.filter { $0.domain.hasSuffix("x.com") || $0.domain.hasSuffix("twitter.com") }
-        let hasAuth = xs.contains { $0.name == "auth_token" && !$0.value.isEmpty }
-        let hasCt0 = xs.contains { $0.name == "ct0" && !$0.value.isEmpty }
-        if hasAuth && hasCt0 { return }
 
         let pairs: [(String, String, Bool)] = [
             ("auth_token", creds.authToken, true),
@@ -45,6 +48,20 @@ enum XSession {
                 }
             }
         }
+    }
+
+    /// Reads the freshest auth_token + ct0 from WebKit's cookie store, falling back to saved Secrets.
+    @MainActor
+    static func exportCredentials(from store: WKHTTPCookieStore = WKWebsiteDataStore.default().httpCookieStore) async -> XCredentials? {
+        let saved = load()
+        let cookies: [HTTPCookie] = await withCheckedContinuation { cont in
+            store.getAllCookies { cont.resume(returning: $0) }
+        }
+        let xs = cookies.filter { $0.domain.hasSuffix("x.com") || $0.domain.hasSuffix("twitter.com") }
+        let auth = xs.first(where: { $0.name == "auth_token" && !$0.value.isEmpty })?.value ?? saved?.authToken
+        let ct0 = xs.first(where: { $0.name == "ct0" && !$0.value.isEmpty })?.value ?? saved?.ct0
+        guard let auth, !auth.isEmpty, let ct0, !ct0.isEmpty else { return saved }
+        return XCredentials(authToken: auth, ct0: ct0)
     }
 }
 

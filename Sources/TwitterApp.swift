@@ -15,6 +15,10 @@ struct TwitterApp: App {
     @StateObject private var config = FeedConfig()
     @StateObject private var theme = Theme()
 
+    init() {
+        LocalNotificationManager.shared.registerBackgroundTask()
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()
@@ -80,8 +84,16 @@ struct RootView: View {
         content
             .environmentObject(nav)
             .onChange(of: phase) { p in
+                if p == .background {
+                    LocalNotificationManager.shared.scheduleNextRefresh()
+                    return
+                }
                 guard p == .active, let f = config.shown.first(where: { $0.id == nav.feed }) else { return }
                 Task { await store.refreshIfStale(f) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .openAlertsTab)) { _ in
+                nav.tab = 2
+                Task { await store.loadNotifications() }
             }
             #if targetEnvironment(macCatalyst)
             .onReceive(NotificationCenter.default.publisher(for: .macCompose)) { _ in

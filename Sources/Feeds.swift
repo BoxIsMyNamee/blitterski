@@ -312,6 +312,15 @@ final class FeedStore: ObservableObject {
         UserDefaults.standard.set(Array(hiddenPostIDs), forKey: "feed.hiddenPostIDs")
     }
 
+    static func exportHiddenPostIDs() -> [String] {
+        Array(hiddenPostIDs)
+    }
+
+    static func restoreHiddenPostIDs(_ ids: [String]) {
+        hiddenPostIDs = Set(ids)
+        UserDefaults.standard.set(Array(hiddenPostIDs), forKey: "feed.hiddenPostIDs")
+    }
+
     /// Duplicate ids (a post reposted twice, overlapping pages) make SwiftUI lists misbehave.
     /// Also filters out posts the user hid via "Show less like this".
     private static func unique(_ posts: [Post]) -> [Post] {
@@ -810,6 +819,8 @@ final class FeedStore: ObservableObject {
                     date: BlueskyClient.parseDate(n.indexedAt),
                     postID: targetPostID)
             }
+            LocalNotificationManager.shared.markSeen(items: r.items)
+            LocalNotificationManager.shared.clearBadge()
         } catch {
             notifError = error.localizedDescription
         }
@@ -869,6 +880,14 @@ final class FeedStore: ObservableObject {
             toast = "Saved to Bookmarks"
         }
         Self.writeBookmarks(bookmarks)
+    }
+
+    func restoreBookmarks(_ posts: [Post]) {
+        var seen = Set<String>()
+        let deduped = posts.filter { seen.insert($0.id).inserted }
+        bookmarks = deduped
+        bookmarkedIDs = seen
+        Self.writeBookmarks(deduped)
     }
 
     private static func bookmarksURL() -> URL? {
@@ -1083,6 +1102,39 @@ final class FeedStore: ObservableObject {
         recentThreadIDs = []
         recentProfileKeys = []
         Self.clearFeedDiskCaches()
+    }
+
+    func applyRestoredAccounts(xCreds: XCredentials?, bskySession: BskySession?, bskyAvatarURL savedAvatar: String?) async {
+        if let xCreds {
+            Secrets.save(xCreds, key: XSession.key)
+            xConnected = true
+            await XSession.ensureCookies(force: true)
+        } else {
+            Secrets.clear(key: XSession.key)
+            xConnected = false
+        }
+
+        await bsky.restoreSession(bskySession)
+        bskyHandle = bskySession?.handle
+        if let savedAvatar, let url = URL(string: savedAvatar) {
+            bskyAvatarURL = url
+            UserDefaults.standard.set(savedAvatar, forKey: "bsky.avatarURL")
+        } else {
+            bskyAvatarURL = nil
+            UserDefaults.standard.removeObject(forKey: "bsky.avatarURL")
+        }
+
+        states = [:]
+        notifs = []
+        notifError = nil
+        searchSuggestions = []
+        recentThreadIDs = []
+        recentProfileKeys = []
+        Self.clearFeedDiskCaches()
+
+        if bskyHandle != nil {
+            await refreshMyBlueskyAvatar()
+        }
     }
 
     @discardableResult

@@ -1,10 +1,13 @@
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 struct SettingsView: View {
     var embedded = false
     @EnvironmentObject var store: FeedStore
     @EnvironmentObject var theme: Theme
     @EnvironmentObject var nav: Nav
+    @ObservedObject private var localNotifs = LocalNotificationManager.shared
     @State private var showXLogin = false
     @State private var showBskyLogin = false
     @State private var path = NavigationPath()
@@ -106,6 +109,26 @@ struct SettingsView: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                }
+            }
+            Section("Notifications") {
+                NavigationLink {
+                    LocalNotificationsSettingsView()
+                } label: {
+                    HStack {
+                        Label("Background alerts", systemImage: "bell.badge")
+                        Spacer()
+                        Text(localNotifs.enabled ? "On" : "Off")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section("Backup & Restore") {
+                NavigationLink {
+                    BackupRestoreView()
+                } label: {
+                    Label("Export & restore data", systemImage: "externaldrive.badge.icloud")
                 }
             }
             #if targetEnvironment(macCatalyst)
@@ -587,3 +610,264 @@ struct AccentPickerView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 }
+
+struct LocalNotificationsSettingsView: View {
+    @EnvironmentObject var store: FeedStore
+    @ObservedObject private var mgr = LocalNotificationManager.shared
+    @State private var checking = false
+    @State private var statusNote: String?
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Background Bluesky alerts", isOn: Binding(
+                    get: { mgr.enabled },
+                    set: { val in
+                        Task { await mgr.setEnabled(val, bsky: store.bsky) }
+                    }
+                ))
+                .disabled(store.bskyHandle == nil && !mgr.enabled)
+
+                if store.bskyHandle == nil {
+                    Text("Sign in to Bluesky in Settings to receive background alerts.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                if mgr.permissionStatus == .denied {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Notifications are disabled for Blitterski in iOS Settings.")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                        Button("Open iOS Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        }
+                    }
+                }
+            } footer: {
+                Text("Uses iOS Background App Refresh to check Bluesky periodically (typically every 15–60 min) and post local notifications — no paid developer account needed. Works best when installed directly (not inside LiveContainer) and left in the app switcher. Bluesky only.")
+            }
+
+            if mgr.enabled {
+                Section("Alert types") {
+                    Toggle("Replies", isOn: $mgr.replies)
+                    Toggle("Mentions", isOn: $mgr.mentions)
+                    Toggle("Quotes", isOn: $mgr.quotes)
+                    Toggle("Likes", isOn: $mgr.likes)
+                    Toggle("Reposts", isOn: $mgr.reposts)
+                    Toggle("New followers", isOn: $mgr.follows)
+                }
+            }
+
+            Section("Status & testing") {
+                Button {
+                    Task {
+                        checking = true
+                        statusNote = nil
+                        let count = await mgr.checkNow(bsky: store.bsky, postLocal: true)
+                        checking = false
+                        if count < 0 {
+                            statusNote = "Check failed — make sure you're signed in to Bluesky."
+                        } else if count == 0 {
+                            statusNote = "No new Bluesky alerts."
+                        } else {
+                            statusNote = "Sent \(count) new alert\(count == 1 ? "" : "s")."
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Text("Check now")
+                        Spacer()
+                        if checking { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(checking || store.bskyHandle == nil)
+
+                Button("Send test notification") {
+                    Task {
+                        await mgr.sendTestNotification()
+                        statusNote = "Test notification scheduled (arrives in 2 seconds)."
+                    }
+                }
+
+                if let last = mgr.lastChecked {
+                    HStack {
+                        Text("Last checked")
+                        Spacer()
+                        Text(last.formatted(date: .abbreviated, time: .shortened))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let statusNote {
+                    Text(statusNote)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .navigationTitle("Background alerts")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await mgr.refreshPermissionStatus() }
+    }
+}
+
+struct BackupRestoreView: View {
+    @EnvironmentObject var store: FeedStore
+    @EnvironmentObject var config: FeedConfig
+    @EnvironmentObject var theme: Theme
+
+    @State private var exportDoc: BackupDocument?
+    @State private var showExporter = false
+    @State private var showImporter = false
+    @State private var pendingRestore: BlitterskiBackup?
+    @State private var busy = false
+    @State private var statusMessage: String?
+    @State private var errorMessage: String?
+
+    var body: some View {
+        Form {
+            Section("What's included") {
+                Label("Twitter login tokens & cookies", systemImage: "key")
+                Label("Bluesky session", systemImage: "person.badge.key")
+                Label("Gemini API key", systemImage: "sparkles")
+                Label("Feeds, renames & Combined sources", systemImage: "list.bullet")
+                Label("Bookmarks & recent searches", systemImage: "bookmark")
+                Label("Accent color, video & alert settings", systemImage: "slider.horizontal.3")
+            }
+
+            Section {
+                Button {
+                    Task { await prepareExport() }
+                } label: {
+                    HStack {
+                        Label("Export backup file…", systemImage: "square.and.arrow.up")
+                        Spacer()
+                        if busy { ProgressView().controlSize(.small) }
+                    }
+                }
+                .disabled(busy)
+            } header: {
+                Text("Export")
+            } footer: {
+                Text("Saves a JSON file to Files, iCloud Drive, or AirDrop. It contains your Twitter/Bluesky login tokens and Gemini API key — keep it private.")
+            }
+
+            Section {
+                Button {
+                    errorMessage = nil
+                    statusMessage = nil
+                    showImporter = true
+                } label: {
+                    Label("Restore from backup file…", systemImage: "square.and.arrow.down")
+                }
+                .disabled(busy)
+            } header: {
+                Text("Restore")
+            } footer: {
+                Text("Move seamlessly from LiveContainer to a standalone install (or a new device) by importing your backup file here.")
+            }
+
+            if let statusMessage {
+                Section {
+                    Text(statusMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.green)
+                }
+            }
+
+            if let errorMessage {
+                Section {
+                    Text(errorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+            }
+        }
+        .navigationTitle("Backup & Restore")
+        .navigationBarTitleDisplayMode(.inline)
+        .fileExporter(
+            isPresented: $showExporter,
+            document: exportDoc,
+            contentType: .json,
+            defaultFilename: BackupManager.defaultFilename()
+        ) { result in
+            switch result {
+            case .success:
+                errorMessage = nil
+                statusMessage = "Backup saved! Keep this file somewhere private."
+            case .failure(let err):
+                errorMessage = "Export failed: \(err.localizedDescription)"
+            }
+        }
+        .fileImporter(
+            isPresented: $showImporter,
+            allowedContentTypes: [.json],
+            allowsMultipleSelection: false
+        ) { result in
+            handleImport(result)
+        }
+        .alert(
+            "Restore backup?",
+            isPresented: Binding(
+                get: { pendingRestore != nil },
+                set: { if !$0 { pendingRestore = nil } }
+            )
+        ) {
+            Button("Restore", role: .destructive) {
+                guard let b = pendingRestore else { return }
+                pendingRestore = nil
+                Task {
+                    busy = true
+                    await BackupManager.restore(b, store: store, config: config, theme: theme)
+                    busy = false
+                    errorMessage = nil
+                    statusMessage = "Restored: \(BackupManager.summary(b))."
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingRestore = nil
+            }
+        } message: {
+            if let b = pendingRestore {
+                Text("This will replace your current accounts and settings with: \(BackupManager.summary(b)).")
+            }
+        }
+    }
+
+    private func prepareExport() async {
+        busy = true
+        errorMessage = nil
+        statusMessage = nil
+        let backup = await BackupManager.createBackup(store: store, config: config, theme: theme)
+        do {
+            let data = try BackupManager.encode(backup)
+            exportDoc = BackupDocument(data: data)
+            showExporter = true
+        } catch {
+            errorMessage = "Couldn't build backup: \(error.localizedDescription)"
+        }
+        busy = false
+    }
+
+    private func handleImport(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let err):
+            errorMessage = "Import failed: \(err.localizedDescription)"
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let data = try Data(contentsOf: url)
+                let backup = try BackupManager.decode(data)
+                pendingRestore = backup
+            } catch {
+                errorMessage = "Invalid backup file: \(error.localizedDescription)"
+            }
+        }
+    }
+}
+

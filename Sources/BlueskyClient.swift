@@ -150,12 +150,18 @@ struct BskyNotifResponse: Decodable {
     let notifications: [BskyNotif]
 }
 
+struct BskyNotifRecord: Decodable {
+    let text: String?
+}
+
 struct BskyNotif: Decodable {
     let uri: String
     let author: BskyAuthor
     let reason: String
     let reasonSubject: String?
     let indexedAt: String
+    let isRead: Bool?
+    let record: BskyNotifRecord?
 }
 
 struct BskyViewer: Decodable {
@@ -219,6 +225,19 @@ actor BlueskyClient {
     func logout() {
         session = nil
         Secrets.clear(key: BlueskyClient.key)
+    }
+
+    func currentSession() -> BskySession? {
+        session ?? Secrets.load(BskySession.self, key: BlueskyClient.key)
+    }
+
+    func restoreSession(_ s: BskySession?) {
+        session = s
+        if let s {
+            Secrets.save(s, key: BlueskyClient.key)
+        } else {
+            Secrets.clear(key: BlueskyClient.key)
+        }
     }
 
     // MARK: Reading
@@ -305,6 +324,14 @@ actor BlueskyClient {
             postsCount: a.postsCount,
             bannerURL: a.banner.flatMap(URL.init(string:))
         )
+    }
+
+    /// Lightweight notification list without hydrating referenced posts (ideal for background refresh).
+    func listNotificationItems(limit: Int = 25) async throws -> [BskyNotif] {
+        let data = try await get("app.bsky.notification.listNotifications", [
+            URLQueryItem(name: "limit", value: String(limit)),
+        ])
+        return try JSONDecoder().decode(BskyNotifResponse.self, from: data).notifications
     }
 
     /// Recent notifications, plus the posts behind replies, mentions, quotes, likes and reposts so they can be opened.
