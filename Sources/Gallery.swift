@@ -372,6 +372,25 @@ enum MediaSaver {
         }
     }
 
+    static func saveUIImage(_ image: UIImage) async -> String? {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            return "Couldn't save (allow Photos access)"
+        }
+        guard let data = image.pngData() ?? image.jpegData(compressionQuality: 0.95) else {
+            return "Couldn't encode image"
+        }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let req = PHAssetCreationRequest.forAsset()
+                req.addResource(with: .photo, data: data, options: nil)
+            }
+            return nil
+        } catch {
+            return "Couldn't save: \(error.localizedDescription)"
+        }
+    }
+
     static func saveVideo(at fileURL: URL) async -> String? {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {

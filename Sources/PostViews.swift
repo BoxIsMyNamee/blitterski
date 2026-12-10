@@ -100,6 +100,7 @@ struct PostActions: View {
     @EnvironmentObject var store: FeedStore
     @EnvironmentObject var theme: Theme
     @State private var showAppleTranslate = false
+    @State private var showSharePhoto = false
 
     var body: some View {
         let bookmarked = store.isBookmarked(post)
@@ -161,6 +162,11 @@ struct PostActions: View {
             Spacer(minLength: 8)
 
             Menu {
+                Button {
+                    showSharePhoto = true
+                } label: {
+                    Label("Save post as photo", systemImage: "photo.on.rectangle")
+                }
                 if !post.text.isEmpty {
                     Button {
                         if Translator.shared.hasGeminiKey {
@@ -208,6 +214,9 @@ struct PostActions: View {
         .font(.system(size: 16, weight: .semibold))
         .buttonStyle(.borderless)
         .modifier(AppleTranslationSheetModifier(isPresented: $showAppleTranslate, text: post.text))
+        .sheet(isPresented: $showSharePhoto) {
+            PostShareSheet(post: post)
+        }
     }
 }
 
