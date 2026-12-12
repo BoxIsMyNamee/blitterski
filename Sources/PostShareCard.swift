@@ -221,11 +221,13 @@ struct PostShareCardView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let qImg = assets.quoteImage {
+                let ratio = max(0.65, min(1.9, qImg.size.width / max(qImg.size.height, 1)))
                 Image(uiImage: qImg)
                     .resizable()
                     .scaledToFill()
                     .frame(maxWidth: .infinity)
-                    .frame(height: 150)
+                    .aspectRatio(ratio, contentMode: .fit)
+                    .frame(maxHeight: 280)
                     .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }

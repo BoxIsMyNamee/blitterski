@@ -569,26 +569,7 @@ struct QuoteCard: View {
                 .buttonStyle(.plain)
             }
             if !quote.images.isEmpty {
-                let grid = HStack(spacing: 4) {
-                    ForEach(Array(quote.images.prefix(4)), id: \.self) { u in
-                        Color.clear
-                            .frame(height: 110)
-                            .overlay(CachedImage(url: u, fill: true))
-                            .clipped()
-                    }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                if quote.id.isEmpty {
-                    grid
-                } else {
-                    Button {
-                        openPost(PostRoute(postID: quote.id, focusReply: false))
-                    } label: {
-                        grid.contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
+                ImageGrid(urls: quote.images)
             }
             ForEach(quote.videos) { v in
                 InlineVideo(video: v)

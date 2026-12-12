@@ -79,9 +79,28 @@ struct RootView: View {
     @StateObject private var nav = Nav()
     @EnvironmentObject var config: FeedConfig
     @Environment(\.scenePhase) private var phase
+    @State private var showBootSplash = true
+    @State private var bootAppScale: CGFloat = 1.08
+
+    private var isBootReady: Bool {
+        guard store.bootstrapped else { return false }
+        guard let first = config.shown.first else { return true }
+        if !store.xConnected && store.bskyHandle == nil { return true }
+        let st = store.state(for: first)
+        return st.loadedOnce && !st.loading
+    }
+
+    private var showUndoPill: Bool {
+        guard !showBootSplash, store.toast == nil, nav.tab == 0,
+              let snap = store.undoRefresh, snap.feed.id == nav.feed else { return false }
+        return true
+    }
 
     var body: some View {
         content
+            #if !targetEnvironment(macCatalyst)
+            .scaleEffect(showBootSplash ? bootAppScale : 1.0)
+            #endif
             .environmentObject(nav)
             .onChange(of: phase) { p in
                 if p == .background {
@@ -90,6 +109,11 @@ struct RootView: View {
                 }
                 guard p == .active, let f = config.shown.first(where: { $0.id == nav.feed }) else { return }
                 Task { await store.refreshIfStale(f) }
+            }
+            .onChange(of: nav.feed) { feedID in
+                if let snap = store.undoRefresh, snap.feed.id != feedID {
+                    store.dismissUndoRefresh()
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: .openAlertsTab)) { _ in
                 nav.tab = 2
@@ -123,15 +147,66 @@ struct RootView: View {
                         .glass(in: RoundedRectangle(cornerRadius: 14))
                         .padding(.top, 8).padding(.horizontal, 16)
                         .transition(.move(edge: .top).combined(with: .opacity))
+                } else if showUndoPill {
+                    undoPillView
+                }
+            }
+            .overlay {
+                if showBootSplash {
+                    BootSplashOverlay(
+                        isReady: isBootReady,
+                        onOutroStart: {
+                            #if !targetEnvironment(macCatalyst)
+                            withAnimation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.72)) {
+                                bootAppScale = 1.0
+                            }
+                            #endif
+                        },
+                        onComplete: {
+                            showBootSplash = false
+                        }
+                    )
                 }
             }
             .animation(.easeInOut, value: store.toast)
+            .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showUndoPill)
             .task(id: store.toast) {
                 guard store.toast != nil else { return }
                 try? await Task.sleep(nanoseconds: 4_000_000_000)
                 guard !Task.isCancelled else { return }
                 store.toast = nil
             }
+            .task(id: showUndoPill ? store.undoRefresh?.id : nil) {
+                guard showUndoPill, let activeID = store.undoRefresh?.id else { return }
+                try? await Task.sleep(nanoseconds: 6_500_000_000)
+                guard !Task.isCancelled else { return }
+                if store.undoRefresh?.id == activeID {
+                    store.dismissUndoRefresh()
+                }
+            }
+    }
+
+    private var undoPillView: some View {
+        Button {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                store.applyUndoRefresh()
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.caption.weight(.bold))
+                Text("Undo refresh")
+                    .font(.footnote.weight(.semibold))
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .glass(in: Capsule())
+            .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 10)
+        .transition(.move(edge: .top).combined(with: .opacity))
     }
 
     @ViewBuilder private var content: some View {
