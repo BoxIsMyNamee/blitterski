@@ -91,9 +91,17 @@ struct RootView: View {
     }
 
     private var showUndoPill: Bool {
-        guard !showBootSplash, store.toast == nil, nav.tab == 0,
+        guard !showBootSplash, !nav.hideBars, nav.tab == 0,
               let snap = store.undoRefresh, snap.feed.id == nav.feed else { return false }
         return true
+    }
+
+    private var undoBottomPadding: CGFloat {
+        #if targetEnvironment(macCatalyst)
+        return 20
+        #else
+        return nav.bottomInset == 0 ? 132 : 128
+        #endif
     }
 
     var body: some View {
@@ -147,8 +155,12 @@ struct RootView: View {
                         .glass(in: RoundedRectangle(cornerRadius: 14))
                         .padding(.top, 8).padding(.horizontal, 16)
                         .transition(.move(edge: .top).combined(with: .opacity))
-                } else if showUndoPill {
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if showUndoPill {
                     undoPillView
+                        .padding(.bottom, undoBottomPadding)
                 }
             }
             .overlay {
@@ -157,7 +169,7 @@ struct RootView: View {
                         isReady: isBootReady,
                         onOutroStart: {
                             #if !targetEnvironment(macCatalyst)
-                            withAnimation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.72)) {
+                            withAnimation(.timingCurve(0.65, 0, 0.35, 1, duration: 0.55)) {
                                 bootAppScale = 1.0
                             }
                             #endif
@@ -201,12 +213,11 @@ struct RootView: View {
             .foregroundStyle(.primary)
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .glass(in: Capsule())
+            .glass(in: Capsule(), interactive: true)
             .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
         }
         .buttonStyle(.plain)
-        .padding(.top, 10)
-        .transition(.move(edge: .top).combined(with: .opacity))
+        .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
     @ViewBuilder private var content: some View {

@@ -127,20 +127,20 @@ struct BootSplashOverlay: View {
         }
         .allowsHitTesting(!outroStarted)
         .task {
-            // Intro: butterfly & wordmark ease in smoothly.
-            withAnimation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.4)) {
+            // Intro: butterfly & wordmark ease in quickly.
+            withAnimation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.30)) {
                 logoScale = 1.0
                 logoOpacity = 1.0
                 wordmarkOpacity = 1.0
             }
-            try? await Task.sleep(nanoseconds: 450_000_000)
+            try? await Task.sleep(nanoseconds: 320_000_000)
             guard !Task.isCancelled else { return }
             introFinished = true
             tryStartOutro()
         }
         .task {
-            // Safety cap so slow/offline launches never stall on the splash screen.
-            try? await Task.sleep(nanoseconds: 5_500_000_000)
+            // Cap wait at 1.8s so slow X WebView loads never make the boot screen linger.
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
             guard !Task.isCancelled else { return }
             timedOut = true
             tryStartOutro()
@@ -156,35 +156,35 @@ struct BootSplashOverlay: View {
         onOutroStart()
 
         if reduceMotion {
-            withAnimation(.easeOut(duration: 0.35)) {
+            withAnimation(.easeOut(duration: 0.28)) {
                 bgOpacity = 0
                 logoOpacity = 0
                 wordmarkOpacity = 0
             }
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 380_000_000)
+                try? await Task.sleep(nanoseconds: 300_000_000)
                 onComplete()
             }
             return
         }
 
-        // Phase 1: subtle Bluesky anticipation dip (1.0 -> 0.8) + fade wordmark.
-        withAnimation(.easeOut(duration: 0.12)) {
+        // Phase 1: quick Bluesky anticipation dip (1.0 -> 0.8) + fade wordmark.
+        withAnimation(.easeOut(duration: 0.09)) {
             logoScale = 0.8
             wordmarkOpacity = 0
         }
 
         // Phase 2: signature butterfly zoom-through (0.8 -> 45x) while splash fades out.
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 110_000_000)
-            withAnimation(.timingCurve(0.55, 0.055, 0.675, 0.19, duration: 0.62)) {
+            try? await Task.sleep(nanoseconds: 85_000_000)
+            withAnimation(.timingCurve(0.55, 0.055, 0.675, 0.19, duration: 0.48)) {
                 logoScale = 45.0
             }
-            withAnimation(.easeIn(duration: 0.34).delay(0.14)) {
+            withAnimation(.easeIn(duration: 0.26).delay(0.10)) {
                 bgOpacity = 0
                 logoOpacity = 0
             }
-            try? await Task.sleep(nanoseconds: 660_000_000)
+            try? await Task.sleep(nanoseconds: 500_000_000)
             onComplete()
         }
     }
