@@ -253,10 +253,20 @@ struct RootView: View {
 @available(iOS 26.1, *)
 struct NativeRoot: View {
     @EnvironmentObject var nav: Nav
+    @EnvironmentObject var config: FeedConfig
 
     var body: some View {
         TabView(selection: $nav.tab) {
             HomeView(openSettings: { nav.tab = 3 })
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if !nav.hideBars && !config.shown.isEmpty {
+                        FeedSwitcherRow()
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 10)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                .animation(.spring(response: 0.35, dampingFraction: 0.85), value: nav.hideBars)
                 .tabItem { Label("Home", systemImage: "house.fill") }.tag(0)
             SearchView()
                 .tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(1)
@@ -264,52 +274,6 @@ struct NativeRoot: View {
                 .tabItem { Label("Alerts", systemImage: "bell.fill") }.tag(2)
             MyProfileView()
                 .tabItem { Label("Profile", systemImage: "person.crop.circle.fill") }.tag(3)
-        }
-        .tabViewBottomAccessory(isEnabled: nav.tab == 0 && !nav.hideBars) { FeedAccessory() }
-    }
-}
-
-@available(iOS 26.1, *)
-struct FeedAccessory: View {
-    @EnvironmentObject var nav: Nav
-    @EnvironmentObject var config: FeedConfig
-    @EnvironmentObject var theme: Theme
-
-    var body: some View {
-        HStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 4) {
-                        ForEach(config.shown) { f in
-                            let on = nav.feed == f.id
-                            Button {
-                                if on {
-                                    nav.triggerScrollToTop()
-                                } else {
-                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { nav.feed = f.id }
-                                }
-                            } label: {
-                                Text(config.title(f))
-                                    .font(.subheadline.weight(on ? .semibold : .regular))
-                                    .foregroundStyle(on ? theme.accent : Color.primary)
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 12).padding(.vertical, 6)
-                                    .background(on ? theme.accent.opacity(0.18) : Color.clear, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .id(f.id)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                }
-                .onChange(of: nav.feed) { id in withAnimation { proxy.scrollTo(id, anchor: .center) } }
-            }
-            Button { nav.showCompose = true } label: {
-                Image(systemName: "square.and.pencil")
-                    .font(.headline).foregroundStyle(theme.accent)
-                    .frame(width: 44, height: 36)
-            }
-            .buttonStyle(.plain)
         }
     }
 }

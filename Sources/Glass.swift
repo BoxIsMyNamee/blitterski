@@ -49,7 +49,7 @@ struct FloatingBars: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            if nav.tab == 0 && !config.shown.isEmpty { feedRow }
+            if nav.tab == 0 && !config.shown.isEmpty { FeedSwitcherRow() }
             tabBar
         }
         .padding(.horizontal, 16)
@@ -58,49 +58,80 @@ struct FloatingBars: View {
         .opacity(nav.hideBars ? 0 : 1)
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: nav.hideBars)
     }
+}
 
-    private var feedRow: some View {
+/// Floating feed switcher pill (evenly spaced when tabs fit, horizontally scrollable when they overflow)
+/// paired with a separate round compose button.
+struct FeedSwitcherRow: View {
+    @EnvironmentObject var nav: Nav
+    @EnvironmentObject var config: FeedConfig
+    @EnvironmentObject var theme: Theme
+
+    var body: some View {
         HStack(spacing: 10) {
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 2) {
-                        ForEach(config.shown) { f in
-                            let on = nav.feed == f.id
-                            Button {
-                                if on {
-                                    nav.triggerScrollToTop()
-                                } else {
-                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { nav.feed = f.id }
-                                }
-                            } label: {
-                                Text(config.title(f))
-                                    .font(.subheadline.weight(on ? .semibold : .regular))
-                                    .foregroundStyle(on ? theme.accent : Color.primary)
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 14).padding(.vertical, 9)
-                                    .background(on ? theme.accent.opacity(0.18) : Color.clear, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .id(f.id)
-                        }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 2) {
+                    ForEach(config.shown) { f in
+                        feedButton(f, expand: true)
                     }
-                    .padding(4)
                 }
-                .onChange(of: nav.feed) { id in withAnimation { proxy.scrollTo(id, anchor: .center) } }
+                .padding(4)
+
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 2) {
+                            ForEach(config.shown) { f in
+                                feedButton(f, expand: false)
+                                    .id(f.id)
+                            }
+                        }
+                        .padding(4)
+                    }
+                    .onChange(of: nav.feed) { id in
+                        withAnimation { proxy.scrollTo(id, anchor: .center) }
+                    }
+                }
             }
+            .frame(maxWidth: .infinity)
             .glass(in: Capsule())
             .clipShape(Capsule())
 
             Button { nav.showCompose = true } label: {
                 Image(systemName: "square.and.pencil")
-                    .font(.title3.weight(.semibold))
+                    .font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(theme.accent)
-                    .frame(width: 48, height: 48)
+                    .frame(width: 46, height: 46)
                     .glass(in: Circle(), interactive: true)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("New Post")
         }
     }
+
+    private func feedButton(_ f: FeedDef, expand: Bool) -> some View {
+        let on = nav.feed == f.id
+        return Button {
+            if on {
+                nav.triggerScrollToTop()
+            } else {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { nav.feed = f.id }
+            }
+        } label: {
+            Text(config.title(f))
+                .font(.subheadline.weight(on ? .semibold : .regular))
+                .foregroundStyle(on ? theme.accent : Color.primary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .frame(maxWidth: expand ? .infinity : nil)
+                .background(on ? theme.accent.opacity(0.18) : Color.clear, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+extension FloatingBars {
 
     private var tabBar: some View {
         HStack(spacing: 0) {
