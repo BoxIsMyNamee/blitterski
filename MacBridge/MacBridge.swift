@@ -265,6 +265,10 @@ public final class MacBridge: NSObject, MacBridgePlugin {
 
     private func configureWindow(_ window: NSWindow) {
         guard window.styleMask.contains(.resizable) else { return }
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.styleMask.insert(.fullSizeContentView)
+        window.isMovableByWindowBackground = true
         window.minSize = NSSize(width: 520, height: 600)
         let id = ObjectIdentifier(window)
         guard !sizedWindows.contains(id) else { return }

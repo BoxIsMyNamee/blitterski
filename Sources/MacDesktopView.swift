@@ -63,6 +63,7 @@ struct MacDesktopRoot: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(.systemBackground))
+            .ignoresSafeArea(.container, edges: .top)
         }
         .onAppear {
             nav.bottomInset = 24
@@ -168,7 +169,7 @@ struct MacDesktopRoot: View {
                 .padding(.bottom, 12)
             }
         }
-        .padding(.top, 18)
+        .padding(.top, 38)
         .padding(.trailing, compact ? 8 : 16)
         .padding(.leading, compact ? 8 : 8)
         .frame(maxHeight: .infinity, alignment: .top)
@@ -236,7 +237,7 @@ struct MacDesktopRoot: View {
 
             Spacer()
         }
-        .padding(.top, 20)
+        .padding(.top, 14)
         .padding(.leading, 18)
         .padding(.trailing, 8)
         .frame(maxHeight: .infinity, alignment: .topLeading)
@@ -323,65 +324,29 @@ private struct MacFeedRailRow: View {
     }
 }
 
-/// Top feed tab bar inside the centered Home column on macOS (like Twitter / Bluesky web),
-/// with a full-width top strip that scrolls all the way back to the top of the feed on click.
+/// Top feed tab bar inside the centered Home column on macOS (flush with the top edge, evenly spaced when tabs fit).
 struct MacFeedTabBar: View {
     @EnvironmentObject var config: FeedConfig
     @EnvironmentObject var store: FeedStore
     @EnvironmentObject var theme: Theme
     @EnvironmentObject var nav: Nav
-    @State private var topHovered = false
+    @State private var refreshHovered = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            Button {
-                nav.triggerScrollToTop()
-            } label: {
-                ZStack {
-                    (topHovered ? Color.primary.opacity(0.08) : Color.clear)
-                    if topHovered {
-                        Image(systemName: "chevron.up")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
+        HStack(spacing: 0) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 0) {
+                    ForEach(config.shown) { f in
+                        tabButton(f, expand: true)
                     }
                 }
-                .frame(maxWidth: .infinity)
-                .frame(height: 24)
-                .contentShape(Rectangle())
-                .animation(.easeInOut(duration: 0.15), value: topHovered)
-            }
-            .buttonStyle(.plain)
-            .onHover { topHovered = $0 }
 
-            HStack(spacing: 0) {
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 0) {
                             ForEach(config.shown) { f in
-                                let on = nav.feed == f.id
-                                Button {
-                                    if on {
-                                        nav.triggerScrollToTop()
-                                    } else {
-                                        nav.feed = f.id
-                                    }
-                                } label: {
-                                    VStack(spacing: 0) {
-                                        Text(config.title(f))
-                                            .font(.system(size: 14, weight: on ? .semibold : .medium))
-                                            .foregroundStyle(on ? Color.primary : Color.secondary)
-                                            .lineLimit(1)
-                                            .padding(.horizontal, 16)
-                                            .padding(.vertical, 12)
-                                        Capsule()
-                                            .fill(on ? theme.accent : Color.clear)
-                                            .frame(height: 3)
-                                            .padding(.horizontal, 14)
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .id(f.id)
+                                tabButton(f, expand: false)
+                                    .id(f.id)
                             }
                         }
                     }
@@ -389,27 +354,60 @@ struct MacFeedTabBar: View {
                         withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(id, anchor: .center) }
                     }
                 }
+            }
+            .frame(maxWidth: .infinity)
 
-                Button {
-                    if let f = config.shown.first(where: { $0.id == nav.feed }) {
-                        Task { await store.refresh(f) }
-                    }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
+            Button {
+                if let f = config.shown.first(where: { $0.id == nav.feed }) {
+                    Task { await store.refresh(f) }
                 }
-                .buttonStyle(.plain)
-                .padding(.trailing, 6)
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(refreshHovered ? Color.primary : Color.secondary)
+                    .frame(width: 30, height: 30)
+                    .background(
+                        Circle().fill(refreshHovered ? Color.primary.opacity(0.08) : Color.clear)
+                    )
+                    .contentShape(Circle())
             }
-            .background(Color(.systemBackground))
-            .overlay(alignment: .bottom) {
-                Divider()
-            }
+            .buttonStyle(.plain)
+            .onHover { refreshHovered = $0 }
+            .padding(.horizontal, 8)
+            .help("Refresh feed (⌘R)")
+        }
+        .background(Color(.systemBackground))
+        .overlay(alignment: .bottom) {
+            Divider()
         }
         .frame(maxWidth: .infinity)
+    }
+
+    private func tabButton(_ f: FeedDef, expand: Bool) -> some View {
+        let on = nav.feed == f.id
+        return Button {
+            if on {
+                nav.triggerScrollToTop()
+            } else {
+                nav.feed = f.id
+            }
+        } label: {
+            VStack(spacing: 0) {
+                Text(config.title(f))
+                    .font(.system(size: 14, weight: on ? .semibold : .medium))
+                    .foregroundStyle(on ? Color.primary : Color.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                Capsule()
+                    .fill(on ? theme.accent : Color.clear)
+                    .frame(width: 44, height: 3)
+            }
+            .frame(maxWidth: expand ? .infinity : nil)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
