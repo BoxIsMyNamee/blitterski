@@ -135,6 +135,7 @@ final class FeedStore: ObservableObject {
     @Published var undoRefresh: UndoRefreshSnapshot? = nil
     @Published var xConnected: Bool
     @Published var bskyHandle: String? = nil
+    @Published var bskyDID: String? = nil
     @Published var bskyAvatarURL: URL? = nil
     @Published var toast: String? = nil
     @Published var notifs: [NotifItem] = []
@@ -177,17 +178,18 @@ final class FeedStore: ObservableObject {
 
     func bootstrap() async {
         bskyHandle = await bsky.handle
+        bskyDID = await bsky.did
         bootstrapped = true
         await refreshMyBlueskyAvatar()
     }
 
     private func refreshMyBlueskyAvatar() async {
-        guard let handle = bskyHandle, !handle.isEmpty else {
+        guard let actor = bskyDID ?? bskyHandle, !actor.isEmpty else {
             bskyAvatarURL = nil
             UserDefaults.standard.removeObject(forKey: "bsky.avatarURL")
             return
         }
-        if let profile = try? await bsky.profile(actor: handle), let url = profile.avatarURL {
+        if let profile = try? await bsky.profile(actor: actor), let url = profile.avatarURL {
             bskyAvatarURL = url
             UserDefaults.standard.set(url.absoluteString, forKey: "bsky.avatarURL")
             await ImageLoader.shared.prefetch([url])
@@ -726,10 +728,11 @@ final class FeedStore: ObservableObject {
         }.map(\.element)
     }
 
-    /// Normalizes profile keys by network + lowercase handle so profiles opened from Search (DID/rest_id),
-    /// Posts, Notifications, or `@handle` mentions always share the same cache and state.
+    /// Normalizes profile keys by network + actor (DID for Bluesky when known, otherwise lowercase handle)
+    /// so profiles opened from Search, Posts, Notifications, or MyProfileView share the same cache and work even with an invalid handle.
     private static func profileKey(for profile: UserProfile) -> String {
-        "\(profile.network.rawValue):\(profile.handle.lowercased())"
+        let key = profile.network == .bluesky ? profile.bskyActor.lowercased() : profile.handle.lowercased()
+        return "\(profile.network.rawValue):\(key)"
     }
 
     func profileState(for profile: UserProfile) -> State {
@@ -737,7 +740,9 @@ final class FeedStore: ObservableObject {
     }
 
     func resolvedProfile(_ profile: UserProfile) -> UserProfile {
-        profiles[Self.profileKey(for: profile)] ?? profile
+        if let p = profiles[Self.profileKey(for: profile)] { return p }
+        let handleKey = "\(profile.network.rawValue):\(profile.handle.lowercased())"
+        return profiles[handleKey] ?? profile
     }
 
     func loadProfile(_ profile: UserProfile) async {
@@ -751,11 +756,13 @@ final class FeedStore: ObservableObject {
         do {
             switch profile.network {
             case .bluesky:
-                async let prof = bsky.profile(actor: profile.handle)
-                async let feed = bsky.authorFeed(actor: profile.handle)
+                let actor = profile.bskyActor
+                async let prof = bsky.profile(actor: actor)
+                async let feed = bsky.authorFeed(actor: actor)
                 if let p = try? await prof {
                     profiles[pKey] = p
                     profiles[Self.profileKey(for: p)] = p
+                    profiles["bluesky:\(p.handle.lowercased())"] = p
                 }
                 let res = try await feed
                 let posts = Self.unique(res.posts)
@@ -797,7 +804,7 @@ final class FeedStore: ObservableObject {
         st.loading = true
         states[key] = st
         do {
-            let res = try await bsky.authorFeed(actor: profile.handle, cursor: cursor)
+            let res = try await bsky.authorFeed(actor: profile.bskyActor, cursor: cursor)
             let known = Set(st.posts.map(\.id))
             let fresh = Self.unique(res.posts).filter { !known.contains($0.id) }
             st.posts += fresh
@@ -1132,6 +1139,7 @@ final class FeedStore: ObservableObject {
     func loginBluesky(handle: String, password: String, config: FeedConfig) async throws {
         try await bsky.login(identifier: handle, password: password)
         bskyHandle = await bsky.handle
+        bskyDID = await bsky.did
         states = [:]
         await refreshMyBlueskyAvatar()
         await fetchSavedFeeds(config)
@@ -1140,6 +1148,7 @@ final class FeedStore: ObservableObject {
     func logoutBluesky() async {
         await bsky.logout()
         bskyHandle = nil
+        bskyDID = nil
         bskyAvatarURL = nil
         UserDefaults.standard.removeObject(forKey: "bsky.avatarURL")
         states = [:]
@@ -1163,6 +1172,7 @@ final class FeedStore: ObservableObject {
 
         await bsky.restoreSession(bskySession)
         bskyHandle = bskySession?.handle
+        bskyDID = bskySession?.did
         if let savedAvatar, let url = URL(string: savedAvatar) {
             bskyAvatarURL = url
             UserDefaults.standard.set(savedAvatar, forKey: "bsky.avatarURL")
@@ -1179,7 +1189,7 @@ final class FeedStore: ObservableObject {
         recentProfileKeys = []
         Self.clearFeedDiskCaches()
 
-        if bskyHandle != nil {
+        if bskyDID != nil || bskyHandle != nil {
             await refreshMyBlueskyAvatar()
         }
     }

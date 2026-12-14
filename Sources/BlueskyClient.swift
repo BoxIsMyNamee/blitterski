@@ -37,6 +37,7 @@ struct BskyReason: Decodable {
 }
 
 struct BskyAuthor: Decodable {
+    let did: String?
     let handle: String
     let displayName: String?
     let avatar: String?
@@ -205,6 +206,7 @@ actor BlueskyClient {
 
     var isLoggedIn: Bool { session != nil }
     var handle: String? { session?.handle }
+    var did: String? { session?.did }
 
     func login(identifier: String, password: String) async throws {
         var id = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -322,7 +324,8 @@ actor BlueskyClient {
             followersCount: a.followersCount,
             followingCount: a.followsCount,
             postsCount: a.postsCount,
-            bannerURL: a.banner.flatMap(URL.init(string:))
+            bannerURL: a.banner.flatMap(URL.init(string:)),
+            did: a.did
         )
     }
 
@@ -729,6 +732,7 @@ actor BlueskyClient {
         let rkey = p.uri.split(separator: "/").last.map(String.init) ?? ""
         let name = (p.author.displayName?.isEmpty == false) ? p.author.displayName! : p.author.handle
         let fullText = expandFacets(p.record.text ?? "", facets: p.record.facets)
+        let profileSlug = (p.author.handle.lowercased() == "handle.invalid") ? (p.author.did ?? p.author.handle) : p.author.handle
         return Post(id: p.uri, network: .bluesky,
                     authorHandle: p.author.handle, authorName: name,
                     avatarURL: p.author.avatar.flatMap(URL.init(string:)),
@@ -736,7 +740,7 @@ actor BlueskyClient {
                     replyCount: p.replyCount ?? 0, repostCount: p.repostCount ?? 0, likeCount: p.likeCount ?? 0,
                     images: imageURLs(p.embed), videos: videoList(p.embed), quote: quote(p.embed), imageRatio: ratio(p.embed),
                     repostedBy: repostedBy,
-                    url: URL(string: "https://bsky.app/profile/\(p.author.handle)/post/\(rkey)"),
+                    url: URL(string: "https://bsky.app/profile/\(profileSlug)/post/\(rkey)"),
                     liked: p.viewer?.like != nil,
                     reposted: p.viewer?.repost != nil,
                     cid: p.cid,
@@ -747,11 +751,13 @@ actor BlueskyClient {
                     isReply: p.record.reply != nil,
                     linkPreview: externalLink(p.embed),
                     bskyFeedContext: feedContext,
-                    bskyFeedURI: feedURI)
+                    bskyFeedURI: feedURI,
+                    authorDID: p.author.did)
     }
 
     private static func externalLink(_ e: BskyEmbed?) -> LinkPreview? {
         guard let e else { return nil }
+        if externalGif(e) != nil { return nil }
         if let ext = e.external, let uri = ext.uri, let url = URL(string: uri) {
             let title = (ext.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
                 ?? (url.host ?? uri)
@@ -759,6 +765,100 @@ actor BlueskyClient {
                                thumb: ext.thumb.flatMap(URL.init(string:)))
         }
         return externalLink(e.media)
+    }
+
+    /// Parses Bluesky external GIF embeds (Tenor, Klipy, Giphy) into auto-playing, looping MP4 `PostVideo`s.
+    private static func externalGif(_ e: BskyEmbed?) -> PostVideo? {
+        guard let e else { return nil }
+        if let ext = e.external, let uri = ext.uri, let url = URL(string: uri) {
+            let poster = ext.thumb.flatMap(URL.init(string:))
+            if let v = parseExternalGifURL(url, poster: poster) {
+                return v
+            }
+        }
+        return externalGif(e.media)
+    }
+
+    private static func parseExternalGifURL(_ url: URL, poster: URL?) -> PostVideo? {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let host = comps.host?.lowercased() else { return nil }
+        let query = Dictionary(
+            (comps.queryItems ?? []).compactMap { item -> (String, String)? in
+                guard let v = item.value else { return nil }
+                return (item.name, v)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let aspectRatio: CGFloat? = {
+            guard let ws = query["ww"], let hs = query["hh"],
+                  let w = Double(ws), let h = Double(hs), w > 0, h > 0 else { return nil }
+            return CGFloat(w / h)
+        }()
+
+        // 1. Tenor (media.tenor.com / t.gifs.bsky.app)
+        if host == "media.tenor.com" || host == "t.gifs.bsky.app" {
+            let parts = url.pathComponents.filter { $0 != "/" }
+            if parts.count >= 2 {
+                let id = parts[0]
+                let filename = parts[1]
+                if id.contains("AAAAC") || id.contains("AAAAM") || id.contains("AAAP1") {
+                    let mp4ID = id
+                        .replacingOccurrences(of: "AAAAC", with: "AAAP1")
+                        .replacingOccurrences(of: "AAAAM", with: "AAAP1")
+                    let mp4File = filename
+                        .replacingOccurrences(of: ".gif", with: ".mp4", options: .caseInsensitive)
+                        .replacingOccurrences(of: ".webp", with: ".mp4", options: .caseInsensitive)
+                    if let mp4URL = URL(string: "https://t.gifs.bsky.app/\(mp4ID)/\(mp4File)") {
+                        return PostVideo(url: mp4URL, poster: poster, gif: true, aspectRatio: aspectRatio, downloadURL: mp4URL)
+                    }
+                }
+            }
+        }
+
+        // 2. Klipy (static.klipy.com/ii/... / k.gifs.bsky.app/ii/...)
+        if (host == "static.klipy.com" || host == "k.gifs.bsky.app"), url.path.hasPrefix("/ii/") {
+            var parts = url.path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            if let mp4Slug = query["mp4"], !mp4Slug.isEmpty, !parts.isEmpty {
+                parts[parts.count - 1] = "\(mp4Slug).mp4"
+                let mp4Path = parts.joined(separator: "/")
+                if let mp4URL = URL(string: "https://k.gifs.bsky.app\(mp4Path)") {
+                    return PostVideo(url: mp4URL, poster: poster, gif: true, aspectRatio: aspectRatio, downloadURL: mp4URL)
+                }
+            } else if url.path.lowercased().hasSuffix(".mp4"),
+                      let mp4URL = URL(string: "https://k.gifs.bsky.app\(url.path)") {
+                return PostVideo(url: mp4URL, poster: poster, gif: true, aspectRatio: aspectRatio, downloadURL: mp4URL)
+            }
+        }
+
+        // 3. Giphy (giphy.com/gifs/..., media*.giphy.com/media/..., i.giphy.com/...)
+        if let gifId = extractGiphyID(host: host, pathComponents: url.pathComponents.filter { $0 != "/" }),
+           let mp4URL = URL(string: "https://media.giphy.com/media/\(gifId)/giphy.mp4") {
+            return PostVideo(url: mp4URL, poster: poster, gif: true, aspectRatio: aspectRatio, downloadURL: mp4URL)
+        }
+
+        return nil
+    }
+
+    private static func extractGiphyID(host: String, pathComponents parts: [String]) -> String? {
+        if (host == "giphy.com" || host == "www.giphy.com"),
+           parts.count >= 2, parts[0] == "gifs" {
+            let id = parts[1].split(separator: "-").last.map(String.init) ?? ""
+            return id.isEmpty ? nil : id
+        }
+        if host == "media.giphy.com" || (host.hasPrefix("media") && host.hasSuffix(".giphy.com")),
+           parts.count >= 3, parts[0] == "media" {
+            let last = parts.last?.lowercased() ?? ""
+            if last.hasSuffix(".gif") || last.hasSuffix(".webp") || last.hasSuffix(".mp4") {
+                let candidate = parts[parts.count - 2]
+                return candidate.isEmpty ? nil : candidate
+            }
+        }
+        if (host == "i.giphy.com" || host == "www.i.giphy.com"), !parts.isEmpty {
+            let raw = (parts[0] == "media" && parts.count >= 2) ? parts[1] : parts[0]
+            let id = raw.split(separator: ".").first.map(String.init) ?? ""
+            return id.isEmpty ? nil : id
+        }
+        return nil
     }
 
     /// Replaces truncated link spans in Bluesky post text with their full facet URIs so links work when tapped.
@@ -804,11 +904,13 @@ actor BlueskyClient {
         let rkey = uri.split(separator: "/").last.map(String.init) ?? ""
         let imgs = (v.embeds ?? []).flatMap { imageURLs($0) }
         let vids = (v.embeds ?? []).flatMap { videoList($0) }
+        let profileSlug = (a.handle.lowercased() == "handle.invalid") ? (a.did ?? a.handle) : a.handle
         return QuotedPost(name: (a.displayName?.isEmpty == false) ? a.displayName! : a.handle,
                           handle: a.handle, avatar: a.avatar.flatMap(URL.init(string:)), text: t,
                           id: uri, network: .bluesky, date: v.indexedAt.map(parseDate) ?? Date(),
                           images: imgs, videos: vids,
-                          url: URL(string: "https://bsky.app/profile/\(a.handle)/post/\(rkey)"), cid: v.cid)
+                          url: URL(string: "https://bsky.app/profile/\(profileSlug)/post/\(rkey)"), cid: v.cid,
+                          authorDID: a.did)
     }
 
     private static func ratio(_ e: BskyEmbed?) -> CGFloat? {
@@ -822,6 +924,9 @@ actor BlueskyClient {
         if let p = e.playlist, let u = URL(string: p) {
             let ar = e.aspectRatio.flatMap { $0.height > 0 ? CGFloat($0.width / $0.height) : nil }
             return [PostVideo(url: u, poster: e.thumbnail.flatMap(URL.init(string:)), aspectRatio: ar)]
+        }
+        if let gif = externalGif(e) {
+            return [gif]
         }
         return videoList(e.media)
     }

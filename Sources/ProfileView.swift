@@ -21,13 +21,16 @@ struct MyProfileView: View {
     var body: some View {
         NavigationStack(path: $path) {
             Group {
-                if let handle = store.bskyHandle, !handle.isEmpty {
+                if let actor = store.bskyDID ?? store.bskyHandle, !actor.isEmpty {
+                    let handle = store.bskyHandle ?? actor
+                    let display = handle.lowercased() == "handle.invalid" ? "Profile" : "@\(handle)"
                     let me = UserProfile(
-                        id: "bsky:\(handle.lowercased())",
+                        id: "bsky:\(actor.lowercased())",
                         network: .bluesky,
                         handle: handle,
-                        name: "@\(handle)",
-                        avatarURL: nil
+                        name: display,
+                        avatarURL: store.bskyAvatarURL,
+                        did: store.bskyDID
                     )
                     ProfileView(initialProfile: me)
                         .safeAreaInset(edge: .bottom) {
@@ -318,10 +321,23 @@ struct ProfileView: View {
                             .foregroundStyle(theme.accent)
                     }
                 }
-                Text("@\(p.handle)")
-                    .font(.subheadline)
+                if p.isInvalidHandle {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.caption)
+                        Text("Invalid Handle")
+                            .font(.caption.weight(.medium))
+                    }
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.35), lineWidth: 1))
+                } else {
+                    Text("@\(p.handle)")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
 
                 if !p.bio.isEmpty {
                     RichText(text: p.bio, network: p.network)
@@ -423,7 +439,7 @@ struct ProfileView: View {
     private func profileWebURL(_ p: UserProfile) -> URL? {
         switch p.network {
         case .x: return URL(string: "https://x.com/\(p.handle)")
-        case .bluesky: return URL(string: "https://bsky.app/profile/\(p.handle)")
+        case .bluesky: return URL(string: "https://bsky.app/profile/\(p.bskyActor)")
         }
     }
 

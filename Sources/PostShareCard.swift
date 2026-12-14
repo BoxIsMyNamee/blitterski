@@ -109,7 +109,7 @@ struct PostShareCardView: View {
 
             Spacer(minLength: 8)
 
-            NetworkBadge(network: post.network)
+            NetworkBadge(network: .bluesky)
                 .scaleEffect(1.2)
         }
     }
@@ -280,7 +280,7 @@ struct PostShareCardView: View {
                     .font(.system(size: 12.5))
                     .foregroundStyle(secondaryText)
                 Spacer(minLength: 8)
-                Text(post.network == .x ? "Twitter" : "Bluesky")
+                Text("Bluesky")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(secondaryText)
             }

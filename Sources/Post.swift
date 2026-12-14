@@ -35,15 +35,18 @@ struct Post: Identifiable, Hashable, Codable {
     var linkPreview: LinkPreview? = nil
     var bskyFeedContext: String? = nil
     var bskyFeedURI: String? = nil
+    var authorDID: String? = nil
 
     var authorProfile: UserProfile {
         let prefix = network == .x ? "x" : "bsky"
+        let key = (network == .bluesky ? (authorDID ?? authorHandle) : authorHandle).lowercased()
         return UserProfile(
-            id: "\(prefix):\(authorHandle.lowercased())",
+            id: "\(prefix):\(key)",
             network: network,
             handle: authorHandle,
             name: authorName,
-            avatarURL: avatarURL
+            avatarURL: avatarURL,
+            did: authorDID
         )
     }
 }
@@ -79,22 +82,25 @@ struct QuotedPost: Hashable, Codable {
     var likeCount: Int = 0
     var url: URL? = nil
     var cid: String? = nil
+    var authorDID: String? = nil
 
     /// A full post so the quoted one can be opened, liked and replied to like any other.
     var asPost: Post {
         Post(id: id, network: network, authorHandle: handle, authorName: name, avatarURL: avatar,
              text: text, createdAt: date, replyCount: replyCount, repostCount: repostCount, likeCount: likeCount,
-             images: images, videos: videos, url: url, cid: cid, rootURI: id, rootCID: cid)
+             images: images, videos: videos, url: url, cid: cid, rootURI: id, rootCID: cid, authorDID: authorDID)
     }
 
     var authorProfile: UserProfile {
         let prefix = network == .x ? "x" : "bsky"
+        let key = (network == .bluesky ? (authorDID ?? handle) : handle).lowercased()
         return UserProfile(
-            id: "\(prefix):\(handle.lowercased())",
+            id: "\(prefix):\(key)",
             network: network,
             handle: handle,
             name: name,
-            avatarURL: avatar
+            avatarURL: avatar,
+            did: authorDID
         )
     }
 }
@@ -129,6 +135,17 @@ struct UserProfile: Identifiable, Hashable, Codable {
     var postsCount: Int? = nil
     var bannerURL: URL? = nil
     var verified: Bool = false
+    var did: String? = nil
+
+    /// Identifier to pass to Bluesky's `actor` API parameter (prefers immutable DID so invalid handles still load).
+    var bskyActor: String {
+        if let did, !did.isEmpty { return did }
+        return handle
+    }
+
+    var isInvalidHandle: Bool {
+        handle.lowercased() == "handle.invalid"
+    }
 
     /// Upgrades thumbnail avatar URLs (e.g. Twitter `_normal` / `_400x400`) to original full resolution.
     var fullResAvatarURL: URL? {

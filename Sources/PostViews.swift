@@ -162,11 +162,6 @@ struct PostActions: View {
             Spacer(minLength: 8)
 
             Menu {
-                Button {
-                    showSharePhoto = true
-                } label: {
-                    Label("Save post as photo", systemImage: "photo.on.rectangle")
-                }
                 if !post.text.isEmpty {
                     Button {
                         if Translator.shared.hasGeminiKey {
@@ -192,6 +187,11 @@ struct PostActions: View {
                         Label("Copy link", systemImage: "link")
                     }
                     Link(destination: url) { Label("Open original", systemImage: "safari") }
+                }
+                Button {
+                    showSharePhoto = true
+                } label: {
+                    Label("Save post as photo", systemImage: "photo.on.rectangle")
                 }
                 Divider()
                 Button {
