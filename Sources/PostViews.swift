@@ -6,6 +6,8 @@ struct PostRow: View {
     let post: Post
     var onOpen: () -> Void = {}
     var onReply: () -> Void = {}
+    var threadLineAbove: Bool = false
+    var threadLineBelow: Bool = false
     @Environment(\.openProfile) private var openProfile
 
     var body: some View {
@@ -19,10 +21,27 @@ struct PostRow: View {
                 .foregroundStyle(.secondary)
             }
             HStack(alignment: .top, spacing: 10) {
-                Button { openProfile(post.authorProfile) } label: {
-                    Avatar(url: post.avatarURL, size: 44)
+                VStack(spacing: 0) {
+                    if threadLineAbove {
+                        Rectangle()
+                            .fill(Color.secondary.opacity(0.35))
+                            .frame(width: 2, height: 10)
+                            .padding(.bottom, 4)
+                    }
+                    Button { openProfile(post.authorProfile) } label: {
+                        Avatar(url: post.avatarURL, size: 44)
+                    }
+                    .buttonStyle(.plain)
+                    if threadLineBelow {
+                        Rectangle()
+                            .fill(Color.secondary.opacity(0.35))
+                            .frame(width: 2)
+                            .frame(maxHeight: .infinity)
+                            .padding(.top, 4)
+                    }
                 }
-                .buttonStyle(.plain)
+                .frame(width: 44)
+
                 VStack(alignment: .leading, spacing: 4) {
                     header
                     if !post.text.isEmpty {
@@ -41,6 +60,8 @@ struct PostRow: View {
                     }
                     PostActions(post: post, onReply: onReply).padding(.top, 4)
                 }
+                .padding(.top, threadLineAbove ? 10 : 0)
+                .padding(.bottom, threadLineBelow ? 10 : 0)
             }
         }
         .contentShape(Rectangle())

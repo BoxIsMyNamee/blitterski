@@ -752,7 +752,8 @@ actor BlueskyClient {
                     linkPreview: externalLink(p.embed),
                     bskyFeedContext: feedContext,
                     bskyFeedURI: feedURI,
-                    authorDID: p.author.did)
+                    authorDID: p.author.did,
+                    replyParentID: p.record.reply?.parent.uri)
     }
 
     private static func externalLink(_ e: BskyEmbed?) -> LinkPreview? {

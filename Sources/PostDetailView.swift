@@ -34,22 +34,15 @@ struct PostDetailView: View {
         return ScrollView(showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if !parents.isEmpty {
-                    ForEach(parents) { p in
+                    ForEach(Array(parents.enumerated()), id: \.element.id) { idx, p in
                         SwipeRow(liked: p.liked,
                                  onLike: { Task { await store.toggleLike(p) } }) {
-                            VStack(alignment: .leading, spacing: 0) {
-                                PostRow(post: p,
-                                        onOpen: { openPost(PostRoute(postID: p.id, focusReply: false)) },
-                                        onReply: { openPost(PostRoute(postID: p.id, focusReply: true)) })
-                                    .padding(EdgeInsets(top: 12, leading: 14, bottom: 4, trailing: 14))
-                                HStack(spacing: 0) {
-                                    Rectangle()
-                                        .fill(Color.secondary.opacity(0.35))
-                                        .frame(width: 2, height: 18)
-                                        .padding(.leading, 14 + 21)
-                                    Spacer()
-                                }
-                            }
+                            PostRow(post: p,
+                                    onOpen: { openPost(PostRoute(postID: p.id, focusReply: false)) },
+                                    onReply: { openPost(PostRoute(postID: p.id, focusReply: true)) },
+                                    threadLineAbove: idx > 0,
+                                    threadLineBelow: true)
+                                .padding(EdgeInsets(top: idx > 0 ? 0 : 12, leading: 14, bottom: 0, trailing: 14))
                         }
                     }
                     .environment(\.autoplayVideo, false)
@@ -109,15 +102,29 @@ struct PostDetailView: View {
                         .padding(.vertical, 28)
                         .transition(.opacity)
                 } else {
-                    ForEach(replies.posts) { r in
+                    let list = replies.posts
+                    ForEach(Array(list.enumerated()), id: \.element.id) { i, r in
+                        let prev = i > 0 ? list[i - 1] : nil
+                        let next = i + 1 < list.count ? list[i + 1] : nil
+                        let connectsAbove = (prev != nil) && (r.replyParentID == prev?.id)
+                        let connectsBelow = (next != nil) && (next?.replyParentID == r.id)
                         SwipeRow(liked: r.liked,
                                  onLike: { Task { await store.toggleLike(r) } }) {
                             PostRow(post: r,
                                     onOpen: { openPost(PostRoute(postID: r.id, focusReply: false)) },
-                                    onReply: { openPost(PostRoute(postID: r.id, focusReply: true)) })
-                                .padding(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
+                                    onReply: { openPost(PostRoute(postID: r.id, focusReply: true)) },
+                                    threadLineAbove: connectsAbove,
+                                    threadLineBelow: connectsBelow)
+                                .padding(EdgeInsets(
+                                    top: connectsAbove ? 0 : 10,
+                                    leading: 14,
+                                    bottom: connectsBelow ? 0 : 10,
+                                    trailing: 14
+                                ))
                         }
-                        Divider()
+                        if !connectsBelow {
+                            Divider()
+                        }
                     }
                     .environment(\.autoplayVideo, false)
                     .transition(.opacity)

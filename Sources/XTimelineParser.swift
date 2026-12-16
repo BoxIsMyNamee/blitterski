@@ -78,12 +78,17 @@ enum XTimelineParser {
                 }
                 guard id.hasPrefix("conversationthread-") else { continue }
                 sawFocal = true
+                var prevInThreadID: String? = nil
                 for it in (dig(e, ["content", "items"]) as? [[String: Any]]) ?? [] {
                     let itemID = it["entryId"] as? String
                     if isPromoted(it, entryId: itemID) { continue }
                     if let item = it["item"] as? [String: Any],
-                       let p = extract(item, entryId: itemID),
+                       var p = extract(item, entryId: itemID),
                        seen.insert(p.id).inserted {
+                        if p.replyParentID == nil, let prev = prevInThreadID {
+                            p.replyParentID = prev
+                        }
+                        prevInThreadID = p.id
                         replies.append(p)
                     }
                 }
@@ -370,7 +375,8 @@ enum XTimelineParser {
                     liked: legacy["favorited"] as? Bool ?? false,
                     reposted: legacy["retweeted"] as? Bool ?? false,
                     isReply: isReply,
-                    linkPreview: cardPreview)
+                    linkPreview: cardPreview,
+                    replyParentID: isReply ? replyTo : nil)
     }
 
     private static func parseCard(_ r: [String: Any]) -> LinkPreview? {

@@ -36,6 +36,7 @@ struct Post: Identifiable, Hashable, Codable {
     var bskyFeedContext: String? = nil
     var bskyFeedURI: String? = nil
     var authorDID: String? = nil
+    var replyParentID: String? = nil
 
     var authorProfile: UserProfile {
         let prefix = network == .x ? "x" : "bsky"
