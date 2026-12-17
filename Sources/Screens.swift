@@ -523,68 +523,7 @@ struct NotificationsView: View {
         NavigationStack(path: $path) {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 0) {
-                        Color.clear.frame(height: 1).id("notif-top")
-
-                        Picker("Filter", selection: $filter) {
-                            ForEach(NotifFilter.allCases) { f in
-                                Text(f.rawValue).tag(f)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-
-                        Divider()
-
-                        if let e = store.notifError {
-                            VStack(spacing: 10) {
-                                Text(e)
-                                    .font(.footnote)
-                                    .foregroundStyle(.red)
-                                    .multilineTextAlignment(.center)
-                                Button("Try again") { Task { await store.loadNotifications(markSeen: true) } }
-                                    .buttonStyle(.bordered)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 24)
-                            .padding(.horizontal, 20)
-                        }
-
-                        if store.notifs.isEmpty && store.notifLoading {
-                            ProgressView()
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 48)
-                        } else if filteredGroups.isEmpty && !store.notifLoading && store.notifError == nil {
-                            VStack(spacing: 8) {
-                                Image(systemName: filter == .mentions ? "at" : "bell.slash")
-                                    .font(.title2)
-                                    .foregroundStyle(.secondary)
-                                Text(filter == .mentions ? "No mentions or replies yet." : "No notifications yet.")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 56)
-                        }
-
-                        ForEach(filteredGroups) { group in
-                            NotifGroupRow(
-                                group: group,
-                                post: group.postID.flatMap { store.post(id: $0) },
-                                accent: theme.color,
-                                onOpenPost: { id in
-                                    path.append(PostRoute(postID: id, focusReply: false))
-                                },
-                                onOpenProfile: { actor in
-                                    openProfile(for: actor)
-                                }
-                            )
-                            Divider().padding(.leading, 62)
-                        }
-
-                        Color.clear.frame(height: nav.bottomInset + 16)
-                    }
+                    scrollContent
                 }
                 .scrollIndicators(.hidden)
                 .refreshable { await store.loadNotifications(markSeen: true) }
@@ -646,6 +585,72 @@ struct NotificationsView: View {
             if nav.tab == 2 && !path.isEmpty { path.removeLast() }
         }
         #endif
+    }
+
+    private var scrollContent: some View {
+        let groups = filteredGroups
+        return LazyVStack(spacing: 0) {
+            Color.clear.frame(height: 1).id("notif-top")
+
+            Picker("Filter", selection: $filter) {
+                ForEach(NotifFilter.allCases) { f in
+                    Text(f.rawValue).tag(f)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            if let e = store.notifError {
+                VStack(spacing: 10) {
+                    Text(e)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                    Button("Try again") { Task { await store.loadNotifications(markSeen: true) } }
+                        .buttonStyle(.bordered)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+                .padding(.horizontal, 20)
+            }
+
+            if store.notifs.isEmpty && store.notifLoading {
+                ProgressView()
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 48)
+            } else if groups.isEmpty && !store.notifLoading && store.notifError == nil {
+                VStack(spacing: 8) {
+                    Image(systemName: filter == .mentions ? "at" : "bell.slash")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    Text(filter == .mentions ? "No mentions or replies yet." : "No notifications yet.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 56)
+            }
+
+            ForEach(groups) { group in
+                NotifGroupRow(
+                    group: group,
+                    post: group.postID.flatMap { store.post(id: $0) },
+                    accent: theme.color,
+                    onOpenPost: { id in
+                        path.append(PostRoute(postID: id, focusReply: false))
+                    },
+                    onOpenProfile: { actor in
+                        openProfile(for: actor)
+                    }
+                )
+                Divider().padding(.leading, 62)
+            }
+
+            Color.clear.frame(height: nav.bottomInset + 16)
+        }
     }
 
     private func openProfile(for actor: NotifItem) {
@@ -797,7 +802,7 @@ private struct NotifGroupRow: View {
                             Image(systemName: "quote.opening")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
-                            Text("\(q.authorName): \(q.text.isEmpty ? "Media" : q.text)")
+                            Text("\(q.name): \(q.text.isEmpty ? "Media" : q.text)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
