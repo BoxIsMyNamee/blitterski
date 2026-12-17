@@ -75,6 +75,11 @@ struct SettingsView: View {
                     Label("Choose feeds", systemImage: "text.line.first.and.arrowtriangle.forward")
                 }
                 NavigationLink {
+                    MessagesView()
+                } label: {
+                    Label("Bluesky Messages", systemImage: "bubble.left.and.bubble.right")
+                }
+                NavigationLink {
                     BookmarksView()
                 } label: {
                     HStack {

@@ -150,6 +150,10 @@ struct UserProfile: Identifiable, Hashable, Codable {
     var bannerURL: URL? = nil
     var verified: Bool = false
     var did: String? = nil
+    var followingURI: String? = nil
+    var followedBy: Bool = false
+
+    var isFollowing: Bool { followingURI != nil }
 
     /// Identifier to pass to Bluesky's `actor` API parameter (prefers immutable DID so invalid handles still load).
     var bskyActor: String {

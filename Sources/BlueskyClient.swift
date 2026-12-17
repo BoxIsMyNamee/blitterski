@@ -131,6 +131,11 @@ struct BskySearchResponse: Decodable {
     let posts: [BskyPost]
 }
 
+struct BskyActorViewer: Decodable {
+    let following: String?
+    let followedBy: String?
+}
+
 struct BskyActor: Decodable {
     let did: String
     let handle: String
@@ -141,6 +146,32 @@ struct BskyActor: Decodable {
     let followersCount: Int?
     let followsCount: Int?
     let postsCount: Int?
+    let viewer: BskyActorViewer?
+}
+
+struct BskyUploadImage {
+    let jpegData: Data
+    let alt: String
+    let width: Int
+    let height: Int
+}
+
+struct BskyConvo: Identifiable, Hashable {
+    let id: String
+    let peerDID: String
+    let peerHandle: String
+    let peerName: String
+    let peerAvatar: URL?
+    let lastText: String
+    let lastDate: Date
+    let unreadCount: Int
+}
+
+struct BskyChatMessage: Identifiable, Hashable {
+    let id: String
+    let senderDID: String
+    let text: String
+    let sentAt: Date
 }
 
 struct BskyActorsResponse: Decodable {
@@ -325,7 +356,9 @@ actor BlueskyClient {
             followingCount: a.followsCount,
             postsCount: a.postsCount,
             bannerURL: a.banner.flatMap(URL.init(string:)),
-            did: a.did
+            did: a.did,
+            followingURI: a.viewer?.following,
+            followedBy: a.viewer?.followedBy != nil
         )
     }
 
@@ -566,7 +599,82 @@ actor BlueskyClient {
         try await deleteRecord("app.bsky.feed.repost", recordURI)
     }
 
-    func createPost(text: String) async throws {
+    func follow(did: String) async throws -> String {
+        try await createRecord("app.bsky.graph.follow", [
+            "$type": "app.bsky.graph.follow",
+            "subject": did,
+            "createdAt": Self.now(),
+        ])
+    }
+
+    func unfollow(recordURI: String) async throws {
+        try await deleteRecord("app.bsky.graph.follow", recordURI)
+    }
+
+    func deletePost(uri: String) async throws {
+        try await deleteRecord("app.bsky.feed.post", uri)
+    }
+
+    func uploadBlob(jpegData: Data) async throws -> [String: Any] {
+        for attempt in 0..<2 {
+            guard let s = session else { throw BskyError.notLoggedIn }
+            var req = URLRequest(url: URL(string: base + "com.atproto.repo.uploadBlob")!)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 30
+            req.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer \(s.accessJwt)", forHTTPHeaderField: "Authorization")
+            req.httpBody = jpegData
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 200 {
+                guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let blob = obj["blob"] as? [String: Any] else { throw BskyError.badResponse }
+                return blob
+            }
+            let body = String(decoding: data, as: UTF8.self)
+            if attempt == 0, body.contains("ExpiredToken") {
+                try await refresh()
+                continue
+            }
+            throw BskyError.http(code, body)
+        }
+        throw BskyError.badResponse
+    }
+
+    private func buildEmbed(images: [BskyUploadImage], quote: (uri: String, cid: String)?) async throws -> [String: Any]? {
+        var uploadedImages: [[String: Any]] = []
+        for img in images.prefix(4) {
+            let blob = try await uploadBlob(jpegData: img.jpegData)
+            var entry: [String: Any] = [
+                "alt": img.alt,
+                "image": blob,
+            ]
+            if img.width > 0 && img.height > 0 {
+                entry["aspectRatio"] = ["width": img.width, "height": img.height]
+            }
+            uploadedImages.append(entry)
+        }
+        let imagesEmbed: [String: Any]? = uploadedImages.isEmpty ? nil : [
+            "$type": "app.bsky.embed.images",
+            "images": uploadedImages,
+        ]
+        let recordEmbed: [String: Any]? = quote.map { q in
+            [
+                "$type": "app.bsky.embed.record",
+                "record": ["uri": q.uri, "cid": q.cid],
+            ]
+        }
+        if let imagesEmbed, let recordEmbed {
+            return [
+                "$type": "app.bsky.embed.recordWithMedia",
+                "record": recordEmbed,
+                "media": imagesEmbed,
+            ]
+        }
+        return imagesEmbed ?? recordEmbed
+    }
+
+    func createPost(text: String, images: [BskyUploadImage] = [], quote: (uri: String, cid: String)? = nil) async throws {
         var rec: [String: Any] = [
             "$type": "app.bsky.feed.post",
             "text": text,
@@ -574,10 +682,13 @@ actor BlueskyClient {
         ]
         let facets = Self.detectLinkFacets(in: text)
         if !facets.isEmpty { rec["facets"] = facets }
+        if let embed = try await buildEmbed(images: images, quote: quote) {
+            rec["embed"] = embed
+        }
         _ = try await createRecord("app.bsky.feed.post", rec)
     }
 
-    func reply(text: String, parent: (uri: String, cid: String), root: (uri: String, cid: String)) async throws {
+    func reply(text: String, parent: (uri: String, cid: String), root: (uri: String, cid: String), images: [BskyUploadImage] = []) async throws {
         var rec: [String: Any] = [
             "$type": "app.bsky.feed.post",
             "text": text,
@@ -589,7 +700,74 @@ actor BlueskyClient {
         ]
         let facets = Self.detectLinkFacets(in: text)
         if !facets.isEmpty { rec["facets"] = facets }
+        if let embed = try await buildEmbed(images: images, quote: nil) {
+            rec["embed"] = embed
+        }
         _ = try await createRecord("app.bsky.feed.post", rec)
+    }
+
+    // MARK: Direct Messages (AT Protocol Chat Proxy)
+
+    private static let chatProxy = "did:web:api.bsky.chat#bsky_chat"
+
+    func listConvos() async throws -> [BskyConvo] {
+        let myDID = session?.did ?? ""
+        let data = try await get("chat.bsky.convo.listConvos", [URLQueryItem(name: "limit", value: "30")], proxy: Self.chatProxy)
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let convos = obj["convos"] as? [[String: Any]] else { return [] }
+        return convos.compactMap { c -> BskyConvo? in
+            guard let id = c["id"] as? String else { return nil }
+            let members = (c["members"] as? [[String: Any]]) ?? []
+            let peer = members.first(where: { ($0["did"] as? String) != myDID }) ?? members.first
+            let peerDID = peer?["did"] as? String ?? ""
+            let peerHandle = peer?["handle"] as? String ?? "unknown"
+            let rawName = peer?["displayName"] as? String
+            let peerName = (rawName?.isEmpty == false) ? rawName! : peerHandle
+            let peerAvatar = (peer?["avatar"] as? String).flatMap(URL.init(string:))
+            let last = c["lastMessage"] as? [String: Any]
+            let lastText = (last?["text"] as? String) ?? ""
+            let lastDate = (last?["sentAt"] as? String).map(Self.parseDate) ?? Date.distantPast
+            let unread = c["unreadCount"] as? Int ?? 0
+            return BskyConvo(
+                id: id, peerDID: peerDID, peerHandle: peerHandle, peerName: peerName,
+                peerAvatar: peerAvatar, lastText: lastText, lastDate: lastDate, unreadCount: unread
+            )
+        }
+    }
+
+    func getMessages(convoId: String) async throws -> [BskyChatMessage] {
+        let data = try await get("chat.bsky.convo.getMessages", [
+            URLQueryItem(name: "convoId", value: convoId),
+            URLQueryItem(name: "limit", value: "50"),
+        ], proxy: Self.chatProxy)
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let msgs = obj["messages"] as? [[String: Any]] else { return [] }
+        let mapped: [BskyChatMessage] = msgs.compactMap { m in
+            guard let id = m["id"] as? String,
+                  let text = m["text"] as? String else { return nil }
+            let sender = (m["sender"] as? [String: Any])?["did"] as? String ?? ""
+            let sentAt = (m["sentAt"] as? String).map(Self.parseDate) ?? Date()
+            return BskyChatMessage(id: id, senderDID: sender, text: text, sentAt: sentAt)
+        }
+        return mapped.reversed()
+    }
+
+    func sendMessage(convoId: String, text: String) async throws -> BskyChatMessage {
+        let data = try await send("chat.bsky.convo.sendMessage", [
+            "convoId": convoId,
+            "message": ["text": text],
+        ], proxy: Self.chatProxy)
+        if let m = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let id = m["id"] as? String {
+            let sender = (m["sender"] as? [String: Any])?["did"] as? String ?? (session?.did ?? "")
+            let sentAt = (m["sentAt"] as? String).map(Self.parseDate) ?? Date()
+            return BskyChatMessage(id: id, senderDID: sender, text: text, sentAt: sentAt)
+        }
+        return BskyChatMessage(id: UUID().uuidString, senderDID: session?.did ?? "", text: text, sentAt: Date())
+    }
+
+    func markConvoRead(convoId: String) async {
+        _ = try? await send("chat.bsky.convo.updateRead", ["convoId": convoId], proxy: Self.chatProxy)
     }
 
     private func createRecord(_ collection: String, _ record: [String: Any]) async throws -> String {
@@ -610,7 +788,7 @@ actor BlueskyClient {
 
     // MARK: Networking
 
-    private func get(_ method: String, _ query: [URLQueryItem]) async throws -> Data {
+    private func get(_ method: String, _ query: [URLQueryItem], proxy: String? = nil) async throws -> Data {
         for attempt in 0..<2 {
             guard let s = session else { throw BskyError.notLoggedIn }
             var comps = URLComponents(string: base + method)!
@@ -618,6 +796,9 @@ actor BlueskyClient {
             var req = URLRequest(url: comps.url!)
             req.timeoutInterval = 20
             req.setValue("Bearer \(s.accessJwt)", forHTTPHeaderField: "Authorization")
+            if let proxy {
+                req.setValue(proxy, forHTTPHeaderField: "atproto-proxy")
+            }
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if code == 200 { return data }

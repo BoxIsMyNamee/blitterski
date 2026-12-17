@@ -125,8 +125,10 @@ struct PostActions: View {
     var onReply: () -> Void = {}
     @EnvironmentObject var store: FeedStore
     @EnvironmentObject var theme: Theme
+    @EnvironmentObject var nav: Nav
     @State private var showAppleTranslate = false
     @State private var showSharePhoto = false
+    @State private var confirmDelete = false
 
     var body: some View {
         let bookmarked = store.isBookmarked(post)
@@ -143,6 +145,13 @@ struct PostActions: View {
                     Task { await store.toggleRepost(post) }
                 } label: {
                     Label(post.reposted ? "Undo repost" : "Repost", systemImage: "arrow.2.squarepath")
+                }
+                if post.network == .bluesky, post.cid != nil, (store.bskyDID != nil || store.bskyHandle != nil) {
+                    Button {
+                        nav.startQuote(post)
+                    } label: {
+                        Label("Quote post", systemImage: "quote.bubble")
+                    }
                 }
             } label: {
                 ActionLabel(icon: "arrow.2.squarepath", count: post.repostCount, active: post.reposted, color: .green)
@@ -219,6 +228,14 @@ struct PostActions: View {
                 } label: {
                     Label("Save post as photo", systemImage: "photo.on.rectangle")
                 }
+                if store.isOwnBlueskyPost(post) {
+                    Divider()
+                    Button(role: .destructive) {
+                        confirmDelete = true
+                    } label: {
+                        Label("Delete post", systemImage: "trash")
+                    }
+                }
                 Divider()
                 Button {
                     Task { await store.sendFeedFeedback(post, more: true) }
@@ -242,6 +259,14 @@ struct PostActions: View {
         .modifier(AppleTranslationSheetModifier(isPresented: $showAppleTranslate, text: post.text))
         .sheet(isPresented: $showSharePhoto) {
             PostShareSheet(post: post)
+        }
+        .alert("Delete post?", isPresented: $confirmDelete) {
+            Button("Delete", role: .destructive) {
+                Task { await store.deletePost(post) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This permanently deletes your Bluesky post.")
         }
     }
 }

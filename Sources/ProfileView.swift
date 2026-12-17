@@ -304,6 +304,24 @@ struct ProfileView: View {
                     NetworkBadge(network: p.network)
                         .frame(width: 34, height: 34)
                         .background(Color.secondary.opacity(0.14), in: Circle())
+
+                    if p.network == .bluesky, let did = p.did, !did.isEmpty,
+                       store.bskyDID != nil, did != store.bskyDID {
+                        Button {
+                            Task { await store.toggleFollow(p) }
+                        } label: {
+                            Text(p.isFollowing ? "Following" : "Follow")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(p.isFollowing ? Color.primary : Color.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(
+                                    p.isFollowing ? Color.secondary.opacity(0.18) : theme.accent,
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.top, 10)
             }
@@ -321,22 +339,32 @@ struct ProfileView: View {
                             .foregroundStyle(theme.accent)
                     }
                 }
-                if p.isInvalidHandle {
-                    HStack(spacing: 4) {
-                        Image(systemName: "exclamationmark.triangle")
-                            .font(.caption)
-                        Text("Invalid Handle")
-                            .font(.caption.weight(.medium))
-                    }
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.35), lineWidth: 1))
-                } else {
-                    Text("@\(p.handle)")
-                        .font(.subheadline)
+                HStack(spacing: 8) {
+                    if p.isInvalidHandle {
+                        HStack(spacing: 4) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.caption)
+                            Text("Invalid Handle")
+                                .font(.caption.weight(.medium))
+                        }
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.35), lineWidth: 1))
+                    } else {
+                        Text("@\(p.handle)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if p.followedBy {
+                        Text("Follows you")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.15), in: Capsule())
+                    }
                 }
 
                 if !p.bio.isEmpty {

@@ -28,6 +28,7 @@ final class Nav: ObservableObject {
     @Published var tab = 0
     @Published var feed = ""
     @Published var showCompose = false
+    @Published var quotingPost: Post? = nil
     @Published var hideBars = false
     /// Extra scroll room needed under the custom floating bars (0 when the system tab bar is used).
     @Published var bottomInset: CGFloat = 150
@@ -35,6 +36,11 @@ final class Nav: ObservableObject {
     @Published var scrollToTop = 0
 
     func triggerScrollToTop() { scrollToTop &+= 1 }
+
+    func startQuote(_ post: Post) {
+        quotingPost = post
+        showCompose = true
+    }
 }
 
 struct FloatingBars: View {

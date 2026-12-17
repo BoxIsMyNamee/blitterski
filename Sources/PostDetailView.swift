@@ -1,4 +1,6 @@
 import SwiftUI
+import PhotosUI
+import UIKit
 
 struct PostDetailView: View {
     let route: PostRoute
@@ -7,6 +9,8 @@ struct PostDetailView: View {
     @Environment(\.openPost) private var openPost
     @Environment(\.openProfile) private var openProfile
     @State private var text = ""
+    @State private var replyPickerItems: [PhotosPickerItem] = []
+    @State private var replyPhotos: [PickedPhoto] = []
     @State private var sending = false
     @State private var error: String?
     @State private var isVisible = true
@@ -190,8 +194,58 @@ struct PostDetailView: View {
     private func composer(_ post: Post) -> some View {
         let limit = post.network == .x ? 280 : 300
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return VStack(alignment: .trailing, spacing: 4) {
+        let hasContent = !trimmed.isEmpty || (post.network == .bluesky && !replyPhotos.isEmpty)
+        return VStack(alignment: .trailing, spacing: 6) {
+            if post.network == .bluesky && !replyPhotos.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(replyPhotos) { p in
+                            ZStack(alignment: .topTrailing) {
+                                Image(uiImage: p.image)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 72, height: 72)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                Button {
+                                    replyPhotos.removeAll { $0.id == p.id }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.white, .black.opacity(0.75))
+                                }
+                                .padding(3)
+                            }
+                        }
+                    }
+                }
+            }
             HStack(alignment: .top, spacing: 8) {
+                if post.network == .bluesky {
+                    PhotosPicker(
+                        selection: $replyPickerItems,
+                        maxSelectionCount: max(1, 4 - replyPhotos.count),
+                        matching: .images
+                    ) {
+                        Image(systemName: "photo")
+                            .font(.headline)
+                            .foregroundStyle(replyPhotos.count >= 4 ? Color.secondary : theme.accent)
+                            .frame(width: 34, height: 38)
+                    }
+                    .disabled(replyPhotos.count >= 4)
+                    .onChange(of: replyPickerItems) { items in
+                        guard !items.isEmpty else { return }
+                        Task {
+                            for item in items {
+                                guard replyPhotos.count < 4 else { break }
+                                if let data = try? await item.loadTransferable(type: Data.self),
+                                   let img = UIImage(data: data) {
+                                    replyPhotos.append(PickedPhoto(image: img))
+                                }
+                            }
+                            replyPickerItems = []
+                        }
+                    }
+                }
                 TextField("Reply to @\(post.authorHandle)", text: $text, axis: .vertical)
                     .lineLimit(1...6)
                     .focused($focused)
@@ -203,7 +257,7 @@ struct PostDetailView: View {
                     if sending { ProgressView() } else { Text("Reply").fontWeight(.semibold) }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(sending || trimmed.isEmpty || text.count > limit)
+                .disabled(sending || !hasContent || text.count > limit)
             }
             if !text.isEmpty {
                 Text("\(text.count)/\(limit)")
@@ -215,12 +269,14 @@ struct PostDetailView: View {
 
     private func send(_ post: Post) {
         let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let uploads = post.network == .bluesky ? replyPhotos.compactMap { $0.toUploadImage() } : []
         Task {
             sending = true
             error = nil
             do {
-                try await store.reply(to: post, text: body)
+                try await store.reply(to: post, text: body, images: uploads)
                 text = ""
+                replyPhotos = []
                 focused = false
             } catch {
                 self.error = error.localizedDescription

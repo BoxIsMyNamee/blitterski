@@ -1102,14 +1102,15 @@ final class FeedStore: ObservableObject {
         }
     }
 
-    func reply(to p: Post, text: String) async throws {
+    func reply(to p: Post, text: String, images: [BskyUploadImage] = []) async throws {
         let cur = post(id: p.id) ?? p
         switch cur.network {
         case .bluesky:
             guard let cid = cur.cid else { throw BskyError.badResponse }
             try await bsky.reply(text: text,
                                  parent: (cur.id, cid),
-                                 root: (cur.rootURI ?? cur.id, cur.rootCID ?? cid))
+                                 root: (cur.rootURI ?? cur.id, cur.rootCID ?? cid),
+                                 images: images)
         case .x:
             try await xActions.run(.reply(text), statusURL: cur.url)
         }
@@ -1117,10 +1118,14 @@ final class FeedStore: ObservableObject {
         await loadThread(cur)
     }
 
-    func createPost(text: String, toX: Bool, toBluesky: Bool) async throws {
+    func createPost(text: String, toX: Bool, toBluesky: Bool, images: [BskyUploadImage] = [], quote: Post? = nil) async throws {
         var failures: [String] = []
         if toBluesky {
-            do { try await bsky.createPost(text: text) }
+            let quoteRef: (uri: String, cid: String)? = {
+                guard let q = quote, q.network == .bluesky, let cid = q.cid else { return nil }
+                return (q.id, cid)
+            }()
+            do { try await bsky.createPost(text: text, images: images, quote: quoteRef) }
             catch { failures.append("Bluesky: \(error.localizedDescription)") }
         }
         if toX {
@@ -1128,6 +1133,77 @@ final class FeedStore: ObservableObject {
             catch { failures.append("Twitter: \(error.localizedDescription)") }
         }
         if !failures.isEmpty { throw AppError(message: failures.joined(separator: "\n")) }
+    }
+
+    func toggleFollow(_ profile: UserProfile) async {
+        guard profile.network == .bluesky, let did = profile.did, !did.isEmpty else { return }
+        let pKey = Self.profileKey(for: profile)
+        let cur = resolvedProfile(profile)
+        let wasFollowing = cur.followingURI
+        haptic()
+
+        var optimistic = cur
+        if wasFollowing != nil {
+            optimistic.followingURI = nil
+            if let f = optimistic.followersCount { optimistic.followersCount = max(0, f - 1) }
+        } else {
+            optimistic.followingURI = "pending"
+            if let f = optimistic.followersCount { optimistic.followersCount = f + 1 }
+        }
+        profiles[pKey] = optimistic
+        profiles["bluesky:\(cur.handle.lowercased())"] = optimistic
+
+        do {
+            if let recURI = wasFollowing {
+                try await bsky.unfollow(recordURI: recURI)
+                toast = "Unfollowed @\(cur.handle)"
+            } else {
+                let newURI = try await bsky.follow(did: did)
+                var confirmed = optimistic
+                confirmed.followingURI = newURI
+                profiles[pKey] = confirmed
+                profiles["bluesky:\(cur.handle.lowercased())"] = confirmed
+                toast = "Following @\(cur.handle)"
+            }
+        } catch {
+            profiles[pKey] = cur
+            profiles["bluesky:\(cur.handle.lowercased())"] = cur
+            toast = "Couldn't update follow: \(error.localizedDescription)"
+        }
+    }
+
+    func isOwnBlueskyPost(_ post: Post) -> Bool {
+        guard post.network == .bluesky else { return false }
+        if let myDID = bskyDID, let aDID = post.authorDID, !myDID.isEmpty, myDID == aDID {
+            return true
+        }
+        if let myHandle = bskyHandle, !myHandle.isEmpty, myHandle.lowercased() != "handle.invalid",
+           post.authorHandle.lowercased() == myHandle.lowercased() {
+            return true
+        }
+        return false
+    }
+
+    func deletePost(_ post: Post) async {
+        guard post.network == .bluesky else { return }
+        do {
+            try await bsky.deletePost(uri: post.id)
+            var next = states
+            for (k, var st) in next {
+                st.posts.removeAll { $0.id == post.id }
+                next[k] = st
+            }
+            states = next
+            if let idx = bookmarks.firstIndex(where: { $0.id == post.id }) {
+                bookmarks.remove(at: idx)
+                bookmarkedIDs.remove(post.id)
+                Self.writeBookmarks(bookmarks)
+            }
+            Self.clearFeedDiskCaches()
+            toast = "Post deleted"
+        } catch {
+            toast = "Couldn't delete post: \(error.localizedDescription)"
+        }
     }
 
     // MARK: Accounts

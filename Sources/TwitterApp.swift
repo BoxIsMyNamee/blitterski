@@ -152,7 +152,9 @@ struct RootView: View {
                 }
             }
             #endif
-            .sheet(isPresented: $nav.showCompose) { ComposeView() }
+            .sheet(isPresented: $nav.showCompose, onDismiss: { nav.quotingPost = nil }) {
+                ComposeView(quotedPost: nav.quotingPost)
+            }
             #if !targetEnvironment(macCatalyst)
             .sheet(item: $browser.active) { item in
                 SafariSheetView(url: item.url, tint: UIColor(theme.accent))
