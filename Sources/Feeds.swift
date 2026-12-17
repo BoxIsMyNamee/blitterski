@@ -98,9 +98,12 @@ struct NotifItem: Identifiable {
     let reason: String
     let name: String
     let handle: String
+    let did: String?
     let avatar: URL?
     let date: Date
     let postID: String?
+    let snippet: String?
+    let isRead: Bool
 }
 
 // MARK: - Feed loading
@@ -873,8 +876,11 @@ final class FeedStore: ObservableObject {
         }
     }
 
-    func loadNotifications() async {
-        guard bskyHandle != nil else { notifError = "Sign in to Bluesky in Settings to see notifications."; return }
+    func loadNotifications(markSeen: Bool = true) async {
+        guard bskyHandle != nil || bskyDID != nil else {
+            notifError = "Sign in to Bluesky in Settings to see notifications."
+            return
+        }
         notifLoading = true; notifError = nil
         do {
             let r = try await bsky.notifications()
@@ -883,28 +889,43 @@ final class FeedStore: ObservableObject {
             states["notif"] = st
             registerQuotes(posts)
             var seenNotif = Set<String>()
+            var newestDate = Date.distantPast
             notifs = r.items.compactMap { n in
                 let id = n.uri + ":" + n.reason + ":" + n.indexedAt
                 guard seenNotif.insert(id).inserted else { return nil }
                 let targetPostID: String?
-                if ["reply", "mention", "quote"].contains(n.reason) {
+                if ["reply", "mention", "quote", "subscribed-post"].contains(n.reason) {
                     targetPostID = n.uri
-                } else if ["like", "repost"].contains(n.reason) {
+                } else if ["like", "repost", "like-via-repost", "repost-via-repost"].contains(n.reason) {
                     targetPostID = n.reasonSubject
+                } else if n.uri.contains("/app.bsky.feed.post/") {
+                    targetPostID = n.uri
                 } else {
                     targetPostID = nil
                 }
                 let displayName = (n.author.displayName?.isEmpty == false) ? (n.author.displayName ?? n.author.handle) : n.author.handle
+                let date = BlueskyClient.parseDate(n.indexedAt)
+                if date > newestDate { newestDate = date }
+                let snippet = n.record?.text?.trimmingCharacters(in: .whitespacesAndNewlines)
                 return NotifItem(
                     id: id, reason: n.reason,
                     name: displayName,
-                    handle: n.author.handle, avatar: n.author.avatar.flatMap(URL.init(string:)),
-                    date: BlueskyClient.parseDate(n.indexedAt),
-                    postID: targetPostID)
+                    handle: n.author.handle,
+                    did: n.author.did,
+                    avatar: n.author.avatar.flatMap(URL.init(string:)),
+                    date: date,
+                    postID: targetPostID,
+                    snippet: (snippet?.isEmpty == false) ? snippet : nil,
+                    isRead: n.isRead ?? true
+                )
             }
-            LocalNotificationManager.shared.markSeen(items: r.items)
-            LocalNotificationManager.shared.clearBadge()
-            unreadAlertsCount = 0
+            if markSeen {
+                LocalNotificationManager.shared.markSeen(items: r.items)
+                LocalNotificationManager.shared.clearBadge()
+                unreadAlertsCount = 0
+                let seenAt = max(Date(), newestDate.addingTimeInterval(1))
+                await bsky.markNotificationsSeen(at: seenAt)
+            }
         } catch {
             notifError = error.localizedDescription
         }

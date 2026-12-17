@@ -121,7 +121,11 @@ struct RootView: View {
                     return
                 }
                 guard p == .active else { return }
-                Task { await store.refreshUnreadAlerts() }
+                if nav.tab == 2 {
+                    Task { await store.loadNotifications(markSeen: true) }
+                } else {
+                    Task { await store.refreshUnreadAlerts() }
+                }
                 if let f = config.shown.first(where: { $0.id == nav.feed }) {
                     Task { await store.refreshIfStale(f) }
                 }

@@ -371,6 +371,14 @@ actor BlueskyClient {
         return max(0, count)
     }
 
+    /// Marks Bluesky notifications as seen on the server so `getUnreadCount` resets to 0 across sessions.
+    func markNotificationsSeen(at date: Date = Date()) async {
+        guard isLoggedIn else { return }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        _ = try? await send("app.bsky.notification.updateSeen", ["seenAt": iso.string(from: date)])
+    }
+
     /// Lightweight notification list without hydrating referenced posts (ideal for background refresh).
     func listNotificationItems(limit: Int = 25) async throws -> [BskyNotif] {
         let data = try await get("app.bsky.notification.listNotifications", [
@@ -379,7 +387,7 @@ actor BlueskyClient {
         return try JSONDecoder().decode(BskyNotifResponse.self, from: data).notifications
     }
 
-    /// Recent notifications, plus the posts behind replies, mentions, quotes, likes and reposts so they can be opened.
+    /// Recent notifications, plus the posts behind replies, mentions, quotes, subscribed posts, likes and reposts so they can be opened.
     func notifications() async throws -> (items: [BskyNotif], posts: [Post]) {
         let data = try await get("app.bsky.notification.listNotifications", [URLQueryItem(name: "limit", value: "40")])
         let items = try JSONDecoder().decode(BskyNotifResponse.self, from: data).notifications
@@ -387,10 +395,12 @@ actor BlueskyClient {
         var uris: [String] = []
         for n in items {
             let target: String?
-            if ["reply", "mention", "quote"].contains(n.reason) {
+            if ["reply", "mention", "quote", "subscribed-post"].contains(n.reason) {
                 target = n.uri
-            } else if ["like", "repost"].contains(n.reason) {
+            } else if ["like", "repost", "like-via-repost", "repost-via-repost"].contains(n.reason) {
                 target = n.reasonSubject
+            } else if n.uri.contains("/app.bsky.feed.post/") {
+                target = n.uri
             } else {
                 target = nil
             }

@@ -309,8 +309,11 @@ final class LocalNotificationManager: ObservableObject {
         case "mention": action = "mentioned you"
         case "quote": action = "quoted your post"
         case "like": action = "liked your post"
+        case "like-via-repost": action = "liked your repost"
         case "repost": action = "reposted your post"
+        case "repost-via-repost": action = "reposted your repost"
         case "follow": action = "followed you"
+        case "subscribed-post": action = "posted"
         default: action = "interacted with you"
         }
 

@@ -457,55 +457,165 @@ struct SearchView: View {
     }
 }
 
+private enum NotifFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case mentions = "Mentions"
+    var id: String { rawValue }
+}
+
+private struct NotifGroup: Identifiable {
+    let id: String
+    let reason: String
+    let postID: String?
+    let items: [NotifItem]
+
+    var lead: NotifItem { items[0] }
+    var date: Date { lead.date }
+    var hasUnread: Bool { items.contains { !$0.isRead } }
+
+    var uniqueActors: [NotifItem] {
+        var seen = Set<String>()
+        var out: [NotifItem] = []
+        for item in items {
+            let key = (item.did ?? item.handle).lowercased()
+            if seen.insert(key).inserted { out.append(item) }
+        }
+        return out
+    }
+}
+
 struct NotificationsView: View {
     @EnvironmentObject var store: FeedStore
     @EnvironmentObject var nav: Nav
+    @EnvironmentObject var theme: Theme
     @State private var path = NavigationPath()
+    @State private var filter: NotifFilter = .all
+
+    private var filteredGroups: [NotifGroup] {
+        let base: [NotifItem]
+        switch filter {
+        case .all:
+            base = store.notifs
+        case .mentions:
+            base = store.notifs.filter { ["reply", "mention", "quote"].contains($0.reason) }
+        }
+        return Self.group(base)
+    }
+
+    private static func group(_ items: [NotifItem]) -> [NotifGroup] {
+        let groupable: Set<String> = ["like", "like-via-repost", "repost", "repost-via-repost", "follow"]
+        var groups: [NotifGroup] = []
+        for item in items {
+            if groupable.contains(item.reason),
+               let last = groups.last,
+               last.reason == item.reason,
+               last.postID == item.postID {
+                let merged = last.items + [item]
+                groups[groups.count - 1] = NotifGroup(id: last.id, reason: last.reason, postID: last.postID, items: merged)
+            } else {
+                groups.append(NotifGroup(id: item.id, reason: item.reason, postID: item.postID, items: [item]))
+            }
+        }
+        return groups
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
-            List {
-                if let e = store.notifError {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(e).font(.footnote).foregroundStyle(.red)
-                        Button("Try again") { Task { await store.loadNotifications() } }
-                            .buttonStyle(.bordered)
-                    }
-                    .padding(.vertical, 4)
-                }
-                if store.notifs.isEmpty && store.notifLoading {
-                    HStack { Spacer(); ProgressView(); Spacer() }
-                        .listRowSeparator(.hidden)
-                        .padding()
-                }
-                if store.notifs.isEmpty && !store.notifLoading && store.notifError == nil {
-                    Text("No notifications yet.").foregroundStyle(.secondary)
-                }
-                ForEach(store.notifs) { n in
-                    Button {
-                        if let id = n.postID, store.post(id: id) != nil {
-                            path.append(PostRoute(postID: id, focusReply: false))
-                        } else if !n.handle.isEmpty {
-                            path.append(UserProfile(
-                                id: "bsky:\(n.handle.lowercased())",
-                                network: .bluesky,
-                                handle: n.handle,
-                                name: n.name,
-                                avatarURL: n.avatar
-                            ))
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        Color.clear.frame(height: 1).id("notif-top")
+
+                        Picker("Filter", selection: $filter) {
+                            ForEach(NotifFilter.allCases) { f in
+                                Text(f.rawValue).tag(f)
+                            }
                         }
-                    } label: { row(n) }
-                    .buttonStyle(.plain)
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+
+                        Divider()
+
+                        if let e = store.notifError {
+                            VStack(spacing: 10) {
+                                Text(e)
+                                    .font(.footnote)
+                                    .foregroundStyle(.red)
+                                    .multilineTextAlignment(.center)
+                                Button("Try again") { Task { await store.loadNotifications(markSeen: true) } }
+                                    .buttonStyle(.bordered)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 24)
+                            .padding(.horizontal, 20)
+                        }
+
+                        if store.notifs.isEmpty && store.notifLoading {
+                            ProgressView()
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 48)
+                        } else if filteredGroups.isEmpty && !store.notifLoading && store.notifError == nil {
+                            VStack(spacing: 8) {
+                                Image(systemName: filter == .mentions ? "at" : "bell.slash")
+                                    .font(.title2)
+                                    .foregroundStyle(.secondary)
+                                Text(filter == .mentions ? "No mentions or replies yet." : "No notifications yet.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 56)
+                        }
+
+                        ForEach(filteredGroups) { group in
+                            NotifGroupRow(
+                                group: group,
+                                post: group.postID.flatMap { store.post(id: $0) },
+                                accent: theme.color,
+                                onOpenPost: { id in
+                                    path.append(PostRoute(postID: id, focusReply: false))
+                                },
+                                onOpenProfile: { actor in
+                                    openProfile(for: actor)
+                                }
+                            )
+                            Divider().padding(.leading, 62)
+                        }
+
+                        Color.clear.frame(height: nav.bottomInset + 16)
+                    }
                 }
-                Color.clear.frame(height: nav.bottomInset).listRowSeparator(.hidden)
+                .scrollIndicators(.hidden)
+                .refreshable { await store.loadNotifications(markSeen: true) }
+                .onChange(of: nav.scrollToTop) { _ in
+                    guard nav.tab == 2 else { return }
+                    if !path.isEmpty {
+                        path = NavigationPath()
+                    } else {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            proxy.scrollTo("notif-top", anchor: .top)
+                        }
+                    }
+                }
             }
-            .listStyle(.plain)
-            .scrollIndicators(.hidden)
-            .refreshable { await store.loadNotifications() }
-            .task(id: store.bskyHandle) { await store.loadNotifications() }
+            .onAppear {
+                if nav.tab == 2 {
+                    Task { await store.loadNotifications(markSeen: true) }
+                }
+            }
+            .task(id: store.bskyHandle) {
+                if nav.tab == 2 {
+                    await store.loadNotifications(markSeen: true)
+                }
+            }
             .task(id: store.notifs.count) {
-                let urls = store.notifs.prefix(40).compactMap(\.avatar)
-                await ImageLoader.shared.prefetch(urls)
+                let avatars = store.notifs.prefix(40).compactMap(\.avatar)
+                let thumbs = store.notifs.prefix(30).compactMap { n -> URL? in
+                    guard let id = n.postID, let p = store.post(id: id) else { return nil }
+                    return p.images.first ?? p.videos.first?.poster
+                }
+                await ImageLoader.shared.prefetch(avatars + thumbs)
             }
             .navigationTitle("Notifications")
             .navigationBarTitleDisplayMode(.inline)
@@ -525,9 +635,11 @@ struct NotificationsView: View {
         .environment(\.openPost, { path.append($0) })
         .environment(\.openProfile, { path.append($0) })
         .onChange(of: path.count) { count in if nav.tab == 2 { nav.hideBars = count > 0 } }
-        .onChange(of: nav.tab) { t in if t == 2 { nav.hideBars = !path.isEmpty } }
-        .onChange(of: nav.scrollToTop) { _ in
-            if nav.tab == 2 && !path.isEmpty { path = NavigationPath() }
+        .onChange(of: nav.tab) { t in
+            if t == 2 {
+                nav.hideBars = !path.isEmpty
+                Task { await store.loadNotifications(markSeen: true) }
+            }
         }
         #if targetEnvironment(macCatalyst)
         .onReceive(NotificationCenter.default.publisher(for: .macNavigateBack)) { _ in
@@ -536,31 +648,259 @@ struct NotificationsView: View {
         #endif
     }
 
-    private func row(_ n: NotifItem) -> some View {
-        let (icon, color, verb): (String, Color, String) = {
-            switch n.reason {
-            case "like": return ("heart.fill", .pink, "liked your post")
-            case "repost": return ("arrow.2.squarepath", .green, "reposted your post")
-            case "follow": return ("person.fill.badge.plus", .blue, "followed you")
-            case "reply": return ("bubble.left.fill", .blue, "replied to you")
-            case "mention": return ("at", .orange, "mentioned you")
-            case "quote": return ("quote.opening", .purple, "quoted your post")
-            default: return ("bell.fill", .gray, n.reason)
-            }
-        }()
-        return HStack(spacing: 12) {
-            Image(systemName: icon).foregroundStyle(color).frame(width: 24)
-            Avatar(url: n.avatar, size: 36)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(n.name) \(verb)").font(.subheadline).lineLimit(2)
-                if let id = n.postID, let p = store.post(id: id), !p.text.isEmpty {
-                    Text(p.text).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+    private func openProfile(for actor: NotifItem) {
+        let key = (actor.did ?? actor.handle).lowercased()
+        guard !key.isEmpty else { return }
+        path.append(UserProfile(
+            id: "bsky:\(key)",
+            network: .bluesky,
+            handle: actor.handle,
+            name: actor.name,
+            avatarURL: actor.avatar,
+            did: actor.did
+        ))
+    }
+}
+
+private struct NotifGroupRow: View {
+    let group: NotifGroup
+    let post: Post?
+    let accent: Color
+    let onOpenPost: (String) -> Void
+    let onOpenProfile: (NotifItem) -> Void
+
+    private var meta: (icon: String, color: Color, verb: String, isPostBody: Bool) {
+        switch group.reason {
+        case "subscribed-post":
+            return ("bell.badge.fill", accent, "posted", true)
+        case "like":
+            return ("heart.fill", .pink, "liked your post", false)
+        case "like-via-repost":
+            return ("heart.fill", .pink, "liked your repost", false)
+        case "repost":
+            return ("arrow.2.squarepath", .green, "reposted your post", false)
+        case "repost-via-repost":
+            return ("arrow.2.squarepath", .green, "reposted your repost", false)
+        case "follow":
+            return ("person.fill.badge.plus", accent, "followed you", false)
+        case "reply":
+            return ("bubble.left.fill", .blue, "replied to you", true)
+        case "mention":
+            return ("at", .orange, "mentioned you", true)
+        case "quote":
+            return ("quote.opening", .purple, "quoted your post", true)
+        case "starterpack-joined":
+            return ("sparkles", .teal, "joined via your starter pack", false)
+        case "verified":
+            return ("checkmark.seal.fill", .blue, "verified you", false)
+        case "unverified":
+            return ("checkmark.seal", .secondary, "removed verification", false)
+        default:
+            let clean = group.reason.replacingOccurrences(of: "-", with: " ")
+            return ("bell.fill", .secondary, clean, false)
+        }
+    }
+
+    private var previewText: String {
+        let raw = post?.text ?? group.lead.snippet ?? ""
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var mediaThumbnails: [(url: URL, isVideo: Bool, isGif: Bool)] {
+        guard let post else { return [] }
+        var out: [(URL, Bool, Bool)] = post.images.prefix(4).map { ($0, false, false) }
+        if out.isEmpty, let v = post.videos.first, let poster = v.poster {
+            out.append((poster, true, v.gif))
+        }
+        return out
+    }
+
+    private func handleRowTap() {
+        if let id = group.postID, post != nil {
+            onOpenPost(id)
+        } else {
+            onOpenProfile(group.lead)
+        }
+    }
+
+    var body: some View {
+        let actors = group.uniqueActors
+        let m = meta
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: m.icon)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(m.color)
+                .frame(width: 28, height: 28)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 6) {
+                if actors.count > 1 {
+                    HStack(alignment: .center, spacing: 6) {
+                        HStack(spacing: 4) {
+                            ForEach(actors.prefix(5)) { actor in
+                                Button { onOpenProfile(actor) } label: {
+                                    Avatar(url: actor.avatar, size: 30)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            if actors.count > 5 {
+                                Text("+\(actors.count - 5)")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(Color.secondary.opacity(0.14), in: Capsule())
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        trailingMeta
+                    }
+                    summaryText(actors: actors, verb: m.verb)
+                } else {
+                    HStack(alignment: .top, spacing: 10) {
+                        Button { onOpenProfile(group.lead) } label: {
+                            Avatar(url: group.lead.avatar, size: 36)
+                        }
+                        .buttonStyle(.plain)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                summaryText(actors: actors, verb: m.verb)
+                                Spacer(minLength: 4)
+                                trailingMeta
+                            }
+                            if !group.lead.handle.isEmpty,
+                               group.lead.handle.lowercased() != "handle.invalid",
+                               group.lead.name.lowercased() != group.lead.handle.lowercased() {
+                                Text("@\(group.lead.handle)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
+
+                if m.isPostBody {
+                    if !previewText.isEmpty {
+                        Text(previewText)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !mediaThumbnails.isEmpty {
+                        mediaStrip
+                    }
+                    if let q = post?.quote {
+                        HStack(spacing: 6) {
+                            Image(systemName: "quote.opening")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Text("\(q.authorName): \(q.text.isEmpty ? "Media" : q.text)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                } else if !previewText.isEmpty || !mediaThumbnails.isEmpty {
+                    HStack(alignment: .top, spacing: 10) {
+                        if !previewText.isEmpty {
+                            Text(previewText)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            Text("Media post")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if let first = mediaThumbnails.first {
+                            CachedImage(url: first.url, fill: true)
+                                .frame(width: 44, height: 44)
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
             }
-            Spacer()
-            Text(shortAge(n.date)).font(.caption).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.vertical, 4)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(group.hasUnread ? accent.opacity(0.07) : Color.clear)
         .contentShape(Rectangle())
+        .onTapGesture { handleRowTap() }
+    }
+
+    private var trailingMeta: some View {
+        HStack(spacing: 5) {
+            Text(shortAge(group.date))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if group.hasUnread {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 7, height: 7)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func summaryText(actors: [NotifItem], verb: String) -> some View {
+        let namesText: Text = {
+            if actors.count == 1 {
+                return Text(actors[0].name).fontWeight(.semibold)
+            } else if actors.count == 2 {
+                return Text(actors[0].name).fontWeight(.semibold)
+                    + Text(" and ").foregroundColor(.secondary)
+                    + Text(actors[1].name).fontWeight(.semibold)
+            } else {
+                let others = actors.count - 1
+                return Text(actors[0].name).fontWeight(.semibold)
+                    + Text(" and \(others) others").fontWeight(.semibold)
+            }
+        }()
+        (namesText + Text(" \(verb)").foregroundColor(.secondary))
+            .font(.subheadline)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var mediaStrip: some View {
+        HStack(spacing: 6) {
+            ForEach(Array(mediaThumbnails.enumerated()), id: \.offset) { _, item in
+                ZStack {
+                    CachedImage(url: item.url, fill: true)
+                    if item.isGif {
+                        Text("GIF")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.65), in: Capsule())
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                            .padding(5)
+                    } else if item.isVideo {
+                        Image(systemName: "play.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 26, height: 26)
+                            .background(Color.black.opacity(0.6), in: Circle())
+                    }
+                }
+                .frame(maxWidth: mediaThumbnails.count == 1 ? 180 : .infinity)
+                .frame(height: mediaThumbnails.count == 1 ? 108 : 76)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
     }
 }
