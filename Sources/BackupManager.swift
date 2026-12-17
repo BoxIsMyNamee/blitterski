@@ -30,8 +30,9 @@ struct BlitterskiBackup: Codable {
     var recentSearches: [String]?
     var hiddenPostIDs: [String]?
 
-    // Local notifications
+    // Local notifications & app preferences
     var localNotifications: LocalNotifSettings?
+    var appPrefs: AppPrefsBackup?
 }
 
 struct BackupDocument: FileDocument {
@@ -80,7 +81,13 @@ enum BackupManager {
             bookmarks: store.bookmarks,
             recentSearches: store.recentSearches,
             hiddenPostIDs: FeedStore.exportHiddenPostIDs(),
-            localNotifications: LocalNotificationManager.shared.exportSettings()
+            localNotifications: LocalNotificationManager.shared.exportSettings(),
+            appPrefs: AppPrefsBackup(
+                mutedWords: AppPrefs.shared.mutedWords,
+                inAppBrowser: AppPrefs.shared.inAppBrowser,
+                postFontScale: AppPrefs.shared.postFontScale,
+                compactMode: AppPrefs.shared.compactMode
+            )
         )
     }
 
@@ -188,6 +195,14 @@ enum BackupManager {
         // Local notifications
         if let notifSettings = backup.localNotifications {
             await LocalNotificationManager.shared.restoreSettings(notifSettings, bsky: store.bsky)
+        }
+
+        // App preferences (muted words, in-app browser, text size, compact mode)
+        if let p = backup.appPrefs {
+            if let mw = p.mutedWords { AppPrefs.shared.mutedWords = mw }
+            if let ib = p.inAppBrowser { AppPrefs.shared.inAppBrowser = ib }
+            if let fs = p.postFontScale { AppPrefs.shared.postFontScale = min(max(fs, 0.85), 1.35) }
+            if let cm = p.compactMode { AppPrefs.shared.compactMode = cm }
         }
 
         store.toast = "Backup restored!"

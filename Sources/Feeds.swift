@@ -139,6 +139,7 @@ final class FeedStore: ObservableObject {
     @Published var bskyAvatarURL: URL? = nil
     @Published var toast: String? = nil
     @Published var notifs: [NotifItem] = []
+    @Published var unreadAlertsCount: Int = 0
     @Published var notifLoading = false
     @Published var notifError: String?
     @Published var searchError: String?
@@ -181,6 +182,12 @@ final class FeedStore: ObservableObject {
         bskyDID = await bsky.did
         bootstrapped = true
         await refreshMyBlueskyAvatar()
+        await refreshUnreadAlerts()
+    }
+
+    func refreshUnreadAlerts() async {
+        guard bskyDID != nil || bskyHandle != nil else { unreadAlertsCount = 0; return }
+        unreadAlertsCount = await bsky.unreadNotificationCount()
     }
 
     private func refreshMyBlueskyAvatar() async {
@@ -371,10 +378,28 @@ final class FeedStore: ObservableObject {
     }
 
     /// Duplicate ids (a post reposted twice, overlapping pages) make SwiftUI lists misbehave.
-    /// Also filters out posts the user hid via "Show less like this".
+    /// Also filters out posts the user hid via "Show less like this" or matching cross-network muted words.
     private static func unique(_ posts: [Post]) -> [Post] {
         var seen = Set<String>()
-        return posts.filter { !hiddenPostIDs.contains($0.id) && seen.insert($0.id).inserted }
+        return posts.filter {
+            !hiddenPostIDs.contains($0.id)
+                && !AppPrefs.shared.isMuted($0)
+                && seen.insert($0.id).inserted
+        }
+    }
+
+    func pruneMutedPosts() {
+        var next = states
+        var changed = false
+        for (k, var st) in next where k != "quoted" {
+            let before = st.posts.count
+            st.posts.removeAll { AppPrefs.shared.isMuted($0) }
+            if st.posts.count != before {
+                next[k] = st
+                changed = true
+            }
+        }
+        if changed { states = next }
     }
 
     /// Alternates Twitter and Bluesky posts 1:1 so neither network dominates the Combined feed,
@@ -875,6 +900,7 @@ final class FeedStore: ObservableObject {
             }
             LocalNotificationManager.shared.markSeen(items: r.items)
             LocalNotificationManager.shared.clearBadge()
+            unreadAlertsCount = 0
         } catch {
             notifError = error.localizedDescription
         }

@@ -41,6 +41,7 @@ struct FloatingBars: View {
     @EnvironmentObject var nav: Nav
     @EnvironmentObject var config: FeedConfig
     @EnvironmentObject var theme: Theme
+    @EnvironmentObject var store: FeedStore
 
     private let tabs: [(String, String)] = [
         ("house.fill", "Home"), ("magnifyingglass", "Search"),
@@ -145,7 +146,15 @@ extension FloatingBars {
                     }
                 } label: {
                     VStack(spacing: 2) {
-                        Image(systemName: t.0).font(.system(size: 19))
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: t.0).font(.system(size: 19))
+                            if i == 2 && store.unreadAlertsCount > 0 {
+                                Circle()
+                                    .fill(Color.red)
+                                    .frame(width: 7, height: 7)
+                                    .offset(x: 4, y: -2)
+                            }
+                        }
                         Text(t.1).font(.system(size: 10, weight: .medium))
                     }
                     .foregroundStyle(on ? theme.accent : Color.secondary)

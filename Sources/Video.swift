@@ -1612,16 +1612,35 @@ struct VideoViewer: View {
     }
 
     private func save() async {
-        guard let saveURL = video.saveURL else { flash("Saving isn't supported for this video"); return }
         guard !saving else { return }
         saving = true
         flash("Saving…")
         defer { saving = false }
+        let dest = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+        defer { try? FileManager.default.removeItem(at: dest) }
         do {
-            let (tmp, _) = try await URLSession.shared.download(from: saveURL)
-            let dest = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
-            try FileManager.default.moveItem(at: tmp, to: dest)
-            defer { try? FileManager.default.removeItem(at: dest) }
+            if let saveURL = video.saveURL {
+                let (tmp, _) = try await URLSession.shared.download(from: saveURL)
+                try FileManager.default.moveItem(at: tmp, to: dest)
+            } else {
+                // Bluesky HLS (.m3u8) stream: export on-device to MP4 via AVAssetExportSession.
+                let asset = AVURLAsset(url: video.url)
+                let preset = AVAssetExportSession.exportPresets(compatibleWith: asset)
+                    .first { $0 == AVAssetExportPresetHighestQuality || $0 == AVAssetExportPreset1280x720 || $0 == AVAssetExportPresetMediumQuality }
+                    ?? AVAssetExportPresetHighestQuality
+                guard let session = AVAssetExportSession(asset: asset, presetName: preset) else {
+                    flash("Couldn't export this video")
+                    return
+                }
+                session.outputURL = dest
+                session.outputFileType = .mp4
+                session.shouldOptimizeForNetworkUse = true
+                await session.export()
+                guard session.status == .completed else {
+                    flash(session.error?.localizedDescription ?? "Couldn't export video")
+                    return
+                }
+            }
             if let err = await MediaSaver.saveVideo(at: dest) {
                 flash(err)
             } else {

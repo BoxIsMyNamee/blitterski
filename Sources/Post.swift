@@ -37,6 +37,7 @@ struct Post: Identifiable, Hashable, Codable {
     var bskyFeedURI: String? = nil
     var authorDID: String? = nil
     var replyParentID: String? = nil
+    var poll: PostPoll? = nil
 
     var authorProfile: UserProfile {
         let prefix = network == .x ? "x" : "bsky"
@@ -50,6 +51,18 @@ struct Post: Identifiable, Hashable, Codable {
             did: authorDID
         )
     }
+}
+
+struct PostPoll: Hashable, Codable {
+    struct Choice: Hashable, Codable, Identifiable {
+        let id: Int
+        let label: String
+        let count: Int
+    }
+    let choices: [Choice]
+    let totalVotes: Int
+    let endsAt: Date?
+    let isFinal: Bool
 }
 
 struct LinkPreview: Hashable, Codable {
@@ -113,14 +126,14 @@ struct PostVideo: Hashable, Identifiable, Codable {
     var aspectRatio: CGFloat? = nil
     var downloadURL: URL? = nil
     var id: URL { url }
-    /// Plain mp4 URL that can be saved to Photos (either `downloadURL` or `url` itself).
+    /// Plain mp4 URL that can be downloaded directly (either `downloadURL` or `url` itself).
     var saveURL: URL? {
         if let d = downloadURL, d.pathExtension.lowercased() == "mp4" { return d }
         if url.pathExtension.lowercased() == "mp4" { return url }
         return nil
     }
-    /// Plain files can be saved to Photos; HLS-only playlists can't.
-    var savable: Bool { saveURL != nil }
+    /// Both direct MP4s and HLS streams (exported via AVAssetExportSession) can be saved to Photos.
+    var savable: Bool { true }
 }
 
 /// Network-agnostic user profile for search results and profile screens.

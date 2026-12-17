@@ -9,18 +9,20 @@ struct PostRow: View {
     var threadLineAbove: Bool = false
     var threadLineBelow: Bool = false
     @Environment(\.openProfile) private var openProfile
+    @ObservedObject private var prefs = AppPrefs.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let avSize = prefs.avatarSize
+        VStack(alignment: .leading, spacing: prefs.compactMode ? 4 : 6) {
             if let by = post.repostedBy {
                 HStack(spacing: 10) {
-                    Image(systemName: "arrow.2.squarepath").frame(width: 44, alignment: .trailing)
+                    Image(systemName: "arrow.2.squarepath").frame(width: avSize, alignment: .trailing)
                     Text("\(post.network == .x ? "Retweeted" : "Reposted") by \(by)").lineLimit(1)
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
             }
-            HStack(alignment: .top, spacing: 10) {
+            HStack(alignment: .top, spacing: prefs.compactMode ? 8 : 10) {
                 VStack(spacing: 0) {
                     if threadLineAbove {
                         Rectangle()
@@ -29,7 +31,7 @@ struct PostRow: View {
                             .padding(.bottom, 4)
                     }
                     Button { openProfile(post.authorProfile) } label: {
-                        Avatar(url: post.avatarURL, size: 44)
+                        Avatar(url: post.avatarURL, size: avSize)
                     }
                     .buttonStyle(.plain)
                     if threadLineBelow {
@@ -40,25 +42,28 @@ struct PostRow: View {
                             .padding(.top, 4)
                     }
                 }
-                .frame(width: 44)
+                .frame(width: avSize)
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: prefs.compactMode ? 3 : 4) {
                     header
                     if !post.text.isEmpty {
                         RichText(text: post.text, network: post.network)
-                            .font(.body)
+                            .font(.system(size: prefs.bodyFontSize))
                             .fixedSize(horizontal: false, vertical: true)
                         PostTranslationView(post: post, showWhenForeignOnly: true)
+                    }
+                    if let poll = post.poll {
+                        PollCard(poll: poll).padding(.top, 2)
                     }
                     if !post.images.isEmpty {
                         ImageGrid(urls: post.images, ratio: post.imageRatio).padding(.top, 2)
                     }
                     ForEach(post.videos) { InlineVideo(video: $0).padding(.top, 2) }
                     if let q = post.quote { QuoteCard(quote: q).padding(.top, 2) }
-                    if post.images.isEmpty && post.videos.isEmpty && post.quote == nil {
+                    if post.images.isEmpty && post.videos.isEmpty && post.quote == nil && post.poll == nil {
                         PostLinkPreview(post: post).padding(.top, 2)
                     }
-                    PostActions(post: post, onReply: onReply).padding(.top, 4)
+                    PostActions(post: post, onReply: onReply).padding(.top, prefs.compactMode ? 2 : 4)
                 }
                 .padding(.top, threadLineAbove ? 10 : 0)
                 .padding(.bottom, threadLineBelow ? 10 : 0)
@@ -926,3 +931,64 @@ struct LinkPreviewCard: View {
         .buttonStyle(.plain)
     }
 }
+
+/// Read-only poll card displaying choices, horizontal percentage bars, and vote total.
+struct PollCard: View {
+    let poll: PostPoll
+    @EnvironmentObject var theme: Theme
+
+    private var maxCount: Int {
+        poll.choices.map(\.count).max() ?? 0
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(poll.choices) { c in
+                let pct = poll.totalVotes > 0 ? Double(c.count) / Double(poll.totalVotes) : 0
+                let isWinner = poll.totalVotes > 0 && c.count == maxCount
+                ZStack(alignment: .leading) {
+                    GeometryReader { geo in
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(isWinner ? theme.accent.opacity(0.28) : Color.secondary.opacity(0.16))
+                            .frame(width: max(4, geo.size.width * pct))
+                    }
+                    HStack {
+                        Text(c.label)
+                            .font(.subheadline.weight(isWinner ? .semibold : .regular))
+                            .lineLimit(2)
+                        Spacer(minLength: 8)
+                        Text("\(Int(round(pct * 100)))%")
+                            .font(.subheadline.weight(isWinner ? .semibold : .regular))
+                            .monospacedDigit()
+                            .foregroundStyle(isWinner ? .primary : .secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                }
+                .frame(minHeight: 34)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            HStack(spacing: 6) {
+                Text("\(poll.totalVotes.formatted()) vote\(poll.totalVotes == 1 ? "" : "s")")
+                if poll.isFinal {
+                    Text("· Final results")
+                } else if let ends = poll.endsAt {
+                    if ends <= Date() {
+                        Text("· Final results")
+                    } else {
+                        Text("· Ends \(ends, style: .relative)")
+                    }
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.top, 2)
+        }
+        .padding(10)
+        .background(Color(.secondarySystemBackground).opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.gray.opacity(0.28), lineWidth: 1))
+    }
+}
+

@@ -363,7 +363,8 @@ enum XTimelineParser {
 
         let replyTo = legacy["in_reply_to_status_id_str"] as? String
         let isReply = (replyTo?.isEmpty == false)
-        let cardPreview = images.isEmpty && videos.isEmpty ? parseCard(r) : nil
+        let poll = parsePoll(r)
+        let cardPreview = (images.isEmpty && videos.isEmpty && poll == nil) ? parseCard(r) : nil
 
         return Post(id: id, network: .x, authorHandle: handle, authorName: name,
                     avatarURL: avatar.flatMap(URL.init(string:)), text: text, createdAt: date,
@@ -376,7 +377,33 @@ enum XTimelineParser {
                     reposted: legacy["retweeted"] as? Bool ?? false,
                     isReply: isReply,
                     linkPreview: cardPreview,
-                    replyParentID: isReply ? replyTo : nil)
+                    replyParentID: isReply ? replyTo : nil,
+                    poll: poll)
+    }
+
+    private static func parsePoll(_ r: [String: Any]) -> PostPoll? {
+        guard let legacy = dig(r, ["card", "legacy"]) as? [String: Any],
+              let name = legacy["name"] as? String,
+              name.lowercased().contains("poll"),
+              let values = legacy["binding_values"] as? [[String: Any]] else { return nil }
+        var strings: [String: String] = [:]
+        var bools: [String: Bool] = [:]
+        for item in values {
+            guard let k = item["key"] as? String, let v = item["value"] as? [String: Any] else { continue }
+            if let s = v["string_value"] as? String { strings[k] = s }
+            if let b = v["boolean_value"] as? Bool { bools[k] = b }
+        }
+        var choices: [PostPoll.Choice] = []
+        for idx in 1...4 {
+            guard let label = strings["choice\(idx)_label"], !label.isEmpty else { continue }
+            let count = Int(strings["choice\(idx)_count"] ?? "0") ?? 0
+            choices.append(PostPoll.Choice(id: idx, label: decodeEntities(label), count: count))
+        }
+        guard choices.count >= 2 else { return nil }
+        let total = choices.reduce(0) { $0 + $1.count }
+        let isFinal = bools["counts_are_final"] ?? false
+        let endsAt = strings["end_datetime_utc"].flatMap { ISO8601DateFormatter().date(from: $0) }
+        return PostPoll(choices: choices, totalVotes: total, endsAt: endsAt, isFinal: isFinal)
     }
 
     private static func parseCard(_ r: [String: Any]) -> LinkPreview? {

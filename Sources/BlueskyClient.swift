@@ -329,6 +329,15 @@ actor BlueskyClient {
         )
     }
 
+    /// Lightweight unread notification count for the Alerts tab badge.
+    func unreadNotificationCount() async -> Int {
+        guard isLoggedIn,
+              let data = try? await get("app.bsky.notification.getUnreadCount", []),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let count = obj["count"] as? Int else { return 0 }
+        return max(0, count)
+    }
+
     /// Lightweight notification list without hydrating referenced posts (ideal for background refresh).
     func listNotificationItems(limit: Int = 25) async throws -> [BskyNotif] {
         let data = try await get("app.bsky.notification.listNotifications", [

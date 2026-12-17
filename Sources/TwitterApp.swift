@@ -78,6 +78,8 @@ struct RootView: View {
     @EnvironmentObject var store: FeedStore
     @StateObject private var nav = Nav()
     @EnvironmentObject var config: FeedConfig
+    @EnvironmentObject var theme: Theme
+    @ObservedObject private var browser = InAppBrowser.shared
     @Environment(\.scenePhase) private var phase
     @State private var showBootSplash = true
     @State private var bootAppScale: CGFloat = 1.08
@@ -110,13 +112,19 @@ struct RootView: View {
             .scaleEffect(showBootSplash ? bootAppScale : 1.0)
             #endif
             .environmentObject(nav)
+            .environment(\.openURL, OpenURLAction { url in
+                browser.open(url)
+            })
             .onChange(of: phase) { p in
                 if p == .background {
                     LocalNotificationManager.shared.scheduleNextRefresh()
                     return
                 }
-                guard p == .active, let f = config.shown.first(where: { $0.id == nav.feed }) else { return }
-                Task { await store.refreshIfStale(f) }
+                guard p == .active else { return }
+                Task { await store.refreshUnreadAlerts() }
+                if let f = config.shown.first(where: { $0.id == nav.feed }) {
+                    Task { await store.refreshIfStale(f) }
+                }
             }
             .onChange(of: nav.feed) { feedID in
                 if let snap = store.undoRefresh, snap.feed.id != feedID {
@@ -145,6 +153,12 @@ struct RootView: View {
             }
             #endif
             .sheet(isPresented: $nav.showCompose) { ComposeView() }
+            #if !targetEnvironment(macCatalyst)
+            .sheet(item: $browser.active) { item in
+                SafariSheetView(url: item.url, tint: UIColor(theme.accent))
+                    .ignoresSafeArea()
+            }
+            #endif
             .overlay { InAppPiPOverlay() }
             .overlay { MediaOverlayHost() }
             .overlay(alignment: .top) {
@@ -254,6 +268,7 @@ struct RootView: View {
 struct NativeRoot: View {
     @EnvironmentObject var nav: Nav
     @EnvironmentObject var config: FeedConfig
+    @EnvironmentObject var store: FeedStore
 
     var body: some View {
         TabView(selection: $nav.tab) {
@@ -272,6 +287,7 @@ struct NativeRoot: View {
                 .tabItem { Label("Search", systemImage: "magnifyingglass") }.tag(1)
             NotificationsView()
                 .tabItem { Label("Alerts", systemImage: "bell.fill") }.tag(2)
+                .badge(store.unreadAlertsCount)
             MyProfileView()
                 .tabItem { Label("Profile", systemImage: "person.crop.circle.fill") }.tag(3)
         }

@@ -12,6 +12,7 @@ struct PostDetailView: View {
     @State private var isVisible = true
     @State private var didAutoFocus = false
     @FocusState private var focused: Bool
+    @ObservedObject private var prefs = AppPrefs.shared
 
     var body: some View {
         Group {
@@ -54,14 +55,15 @@ struct PostDetailView: View {
                         authorRow(post)
                         if !post.text.isEmpty {
                             RichText(text: post.text, network: post.network)
-                                .font(.title3)
+                                .font(.system(size: prefs.detailFontSize))
                                 .fixedSize(horizontal: false, vertical: true)
                             PostTranslationView(post: post, showWhenForeignOnly: true)
                         }
+                        if let poll = post.poll { PollCard(poll: poll) }
                         if !post.images.isEmpty { ImageGrid(urls: post.images, ratio: post.imageRatio) }
                         ForEach(post.videos) { InlineVideo(video: $0) }
                         if let q = post.quote { QuoteCard(quote: q) }
-                        if post.images.isEmpty && post.videos.isEmpty && post.quote == nil {
+                        if post.images.isEmpty && post.videos.isEmpty && post.quote == nil && post.poll == nil {
                             PostLinkPreview(post: post)
                         }
                         Text(post.createdAt.formatted(date: .abbreviated, time: .shortened))

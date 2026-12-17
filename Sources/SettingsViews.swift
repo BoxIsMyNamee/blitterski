@@ -8,6 +8,7 @@ struct SettingsView: View {
     @EnvironmentObject var theme: Theme
     @EnvironmentObject var nav: Nav
     @ObservedObject private var localNotifs = LocalNotificationManager.shared
+    @ObservedObject private var prefs = AppPrefs.shared
     @State private var showXLogin = false
     @State private var showBskyLogin = false
     @State private var path = NavigationPath()
@@ -86,6 +87,19 @@ struct SettingsView: View {
                         }
                     }
                 }
+                NavigationLink {
+                    MutedWordsView()
+                } label: {
+                    HStack {
+                        Label("Muted words", systemImage: "eye.slash")
+                        Spacer()
+                        if !prefs.mutedWords.isEmpty {
+                            Text("\(prefs.mutedWords.count)")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }
             Section("Appearance") {
                 NavigationLink {
@@ -96,6 +110,11 @@ struct SettingsView: View {
                         Spacer()
                         Circle().fill(theme.accent).frame(width: 22, height: 22)
                     }
+                }
+                NavigationLink {
+                    DisplaySettingsView()
+                } label: {
+                    Label("Text size, density & browser", systemImage: "textformat.size")
                 }
             }
             Section("Translation") {
@@ -870,4 +889,101 @@ struct BackupRestoreView: View {
         }
     }
 }
+
+struct MutedWordsView: View {
+    @EnvironmentObject var store: FeedStore
+    @ObservedObject private var prefs = AppPrefs.shared
+    @State private var draft = ""
+
+    var body: some View {
+        Form {
+            Section {
+                HStack {
+                    TextField("Word, phrase, or #hashtag", text: $draft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .onSubmit(addWord)
+                    Button("Add", action: addWord)
+                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            } footer: {
+                Text("Hides matching posts and quote posts across both Twitter and Bluesky feeds (case-insensitive). Included in Backup & Restore.")
+            }
+
+            Section("Muted (\(prefs.mutedWords.count))") {
+                if prefs.mutedWords.isEmpty {
+                    Text("No muted words yet").foregroundStyle(.secondary)
+                } else {
+                    ForEach(prefs.mutedWords, id: \.self) { word in
+                        Text(word)
+                    }
+                    .onDelete { offsets in
+                        prefs.removeMutedWords(at: offsets)
+                    }
+                }
+            }
+        }
+        .navigationTitle("Muted words")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func addWord() {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        prefs.addMutedWord(trimmed)
+        draft = ""
+        store.pruneMutedPosts()
+    }
+}
+
+struct DisplaySettingsView: View {
+    @ObservedObject private var prefs = AppPrefs.shared
+
+    private let sizes: [(label: String, value: Double)] = [
+        ("Small", 0.88),
+        ("Default", 1.0),
+        ("Large", 1.14),
+        ("XL", 1.28),
+    ]
+
+    var body: some View {
+        Form {
+            Section("Post text size") {
+                Picker("Text size", selection: $prefs.postFontScale) {
+                    ForEach(sizes, id: \.value) { item in
+                        Text(item.label).tag(item.value)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Preview")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text("This is how post text will look in your timeline.")
+                        .font(.system(size: prefs.bodyFontSize))
+                }
+                .padding(.vertical, 4)
+            }
+
+            Section {
+                Toggle("Compact feed density", isOn: $prefs.compactMode)
+            } footer: {
+                Text("Tighter post spacing and slightly smaller avatars so more posts fit on screen.")
+            }
+
+            #if !targetEnvironment(macCatalyst)
+            Section {
+                Toggle("Open links in-app (Safari)", isOn: $prefs.inAppBrowser)
+            } footer: {
+                Text("Opens tapped links in a slide-up Safari sheet without leaving Blitterski.")
+            }
+            #endif
+        }
+        .navigationTitle("Display & browser")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 
