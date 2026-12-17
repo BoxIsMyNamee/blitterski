@@ -638,7 +638,7 @@ struct NotificationsView: View {
                 NotifGroupRow(
                     group: group,
                     post: group.postID.flatMap { store.post(id: $0) },
-                    accent: theme.color,
+                    accent: theme.accent,
                     onOpenPost: { id in
                         path.append(PostRoute(postID: id, focusReply: false))
                     },
