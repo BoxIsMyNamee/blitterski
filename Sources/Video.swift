@@ -34,7 +34,11 @@ final class VideoPrefs: ObservableObject {
     private var lastNonZeroVolume: Float
 
     var speakerIcon: String {
-        if muted || volume <= 0.01 { return "speaker.slash.fill" }
+        speakerIcon(forMuted: muted)
+    }
+
+    func speakerIcon(forMuted isMuted: Bool) -> String {
+        if isMuted || volume <= 0.01 { return "speaker.slash.fill" }
         if volume < 0.35 { return "speaker.wave.1.fill" }
         if volume < 0.72 { return "speaker.wave.2.fill" }
         return "speaker.wave.3.fill"
@@ -72,9 +76,9 @@ final class VideoPrefs: ObservableObject {
         }
     }
 
-    func applySession(forPiP: Bool = false) {
+    func applySession(forPiP: Bool = false, forcePlayback: Bool = false) {
         let s = AVAudioSession.sharedInstance()
-        if forPiP || !muted {
+        if forPiP || forcePlayback || !muted {
             try? s.setCategory(.playback, mode: .moviePlayback, options: [])
             try? s.setActive(true)
         } else {
@@ -230,6 +234,10 @@ final class VideoPlayerPool {
         }
     }
 
+    func existingModel(for url: URL) -> VideoPlayerModel? {
+        models[url]
+    }
+
     func model(for video: PostVideo) -> VideoPlayerModel {
         if let existing = models[video.url] {
             order.removeAll { $0 == video.url }
@@ -288,6 +296,8 @@ final class VideoPlayerModel: ObservableObject {
     @Published var isPiPActive = false
 
     var isScrubbing = false
+    @Published var locallyUnmuted = false
+    var effectiveMuted: Bool { VideoPrefs.shared.muted && !locallyUnmuted }
     var isUserPaused: Bool { userPaused }
     private var activeURL: URL
     private var triedFallback = false
@@ -315,7 +325,11 @@ final class VideoPlayerModel: ObservableObject {
 
         VideoPrefs.shared.$muted
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] m in self?.player.isMuted = m }
+            .sink { [weak self] m in
+                guard let self else { return }
+                self.locallyUnmuted = false
+                self.player.isMuted = m
+            }
             .store(in: &bag)
 
         VideoPrefs.shared.$volume
@@ -383,13 +397,33 @@ final class VideoPlayerModel: ObservableObject {
         itemBag.removeAll()
     }
 
-    private func startPlayback() {
-        guard !userPaused, !pausedForBackground else { return }
-        // Re-apply audio session so hidden WKWebViews can't silence unmuted videos after launch.
-        if !VideoPrefs.shared.muted {
+    func unmuteLocally() {
+        locallyUnmuted = true
+        if VideoPrefs.shared.volume <= 0.01 {
+            VideoPrefs.shared.volume = 0.5
+        }
+        VideoPrefs.shared.applySession(forcePlayback: true)
+        player.isMuted = false
+        player.volume = VideoPrefs.shared.volume
+    }
+
+    func clearLocalUnmute() {
+        guard locallyUnmuted else { return }
+        locallyUnmuted = false
+        player.isMuted = VideoPrefs.shared.muted
+        if VideoPrefs.shared.muted {
             VideoPrefs.shared.applySession()
         }
-        player.isMuted = VideoPrefs.shared.muted
+    }
+
+    private func startPlayback() {
+        guard !userPaused, !pausedForBackground else { return }
+        let muted = effectiveMuted
+        // Re-apply audio session so hidden WKWebViews can't silence unmuted videos after launch.
+        if !muted {
+            VideoPrefs.shared.applySession(forcePlayback: true)
+        }
+        player.isMuted = muted
         player.volume = VideoPrefs.shared.volume
         player.play()
     }
@@ -709,24 +743,36 @@ struct MuteButton: View {
     @ObservedObject private var prefs = VideoPrefs.shared
     var size: CGFloat = 32
     var sliderDown: Bool = false
+    var locallyUnmuted: Bool = false
+    var onClearLocalUnmute: (() -> Void)? = nil
     var onInteract: (() -> Void)? = nil
 
     @State private var showSlider = false
     @State private var dragging = false
     @State private var hideTask: Task<Void, Never>?
 
+    private var effectiveMuted: Bool {
+        prefs.muted && !locallyUnmuted
+    }
+
     var body: some View {
         Button {
-            let wasMuted = prefs.muted
-            prefs.toggleMute()
-            onInteract?()
-            if wasMuted {
-                openSlider()
-            } else {
+            if prefs.muted && locallyUnmuted {
+                onClearLocalUnmute?()
+                onInteract?()
                 closeSlider()
+            } else {
+                let wasMuted = prefs.muted
+                prefs.toggleMute()
+                onInteract?()
+                if wasMuted {
+                    openSlider()
+                } else {
+                    closeSlider()
+                }
             }
         } label: {
-            Image(systemName: prefs.speakerIcon)
+            Image(systemName: prefs.speakerIcon(forMuted: effectiveMuted))
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(.white)
                 .frame(width: size, height: size)
@@ -743,7 +789,7 @@ struct MuteButton: View {
         .overlay(alignment: sliderDown ? .top : .bottom) {
             if showSlider {
                 VerticalVolumeSlider(
-                    volume: prefs.muted ? 0 : prefs.volume,
+                    volume: effectiveMuted ? 0 : prefs.volume,
                     onEditingChanged: { editing in
                         dragging = editing
                         onInteract?()
@@ -766,7 +812,7 @@ struct MuteButton: View {
             hideTask?.cancel()
             showSlider = false
         }
-        .accessibilityLabel(prefs.muted ? "Unmute" : "Mute")
+        .accessibilityLabel(effectiveMuted ? "Unmute" : "Mute")
     }
 
     private func openSlider() {
@@ -925,27 +971,28 @@ extension EnvironmentValues {
     }
 }
 
-/// Autoplays (when `autoplayVideo` is true) and loops while on screen; tapping expands seamlessly
-/// using the exact same `AVPlayer` without restarting.
+/// Autoplays (when `autoplayVideo` is true) and loops while on screen; tapping a muted video
+/// unmutes just that video inline, and a second tap expands seamlessly into theater mode.
 struct InlineVideo: View {
     let video: PostVideo
     @State private var token = UUID()
     @State private var onScreen = false
+    @State private var tappedLocalPlay = false
     @State private var discoveredRatio: CGFloat?
     @ObservedObject private var coordinator = VideoCoordinator.shared
     @Environment(\.mediaActive) private var mediaActive
     @Environment(\.autoplayVideo) private var autoplayVideo
 
     private var isExpanded: Bool { coordinator.fullScreenURL == video.url }
+    private var isInAppPiP: Bool { coordinator.inAppPiP?.video.url == video.url }
 
     /// Keeps the inline `AVPlayerLayer` mounted across Control Center (`appActive`) and
     /// `VideoViewer` transitions so it never flashes the first-frame poster underneath.
     private var shouldMountInline: Bool {
-        autoplayVideo
-            && onScreen
+        onScreen
             && mediaActive
             && coordinator.inAppPiP == nil
-            && coordinator.activeInlineID == token
+            && (tappedLocalPlay || (autoplayVideo && coordinator.activeInlineID == token))
     }
 
     private var displayRatio: CGFloat {
@@ -997,10 +1044,16 @@ struct InlineVideo: View {
                     Color.clear
                         .contentShape(Rectangle())
                         .onTapGesture {
+                            let model = VideoPlayerPool.shared.model(for: video)
+                            if !video.gif && model.effectiveMuted {
+                                tappedLocalPlay = true
+                                model.unmuteLocally()
+                                return
+                            }
                             MediaPresenter.shared.openVideo(
                                 video,
-                                model: VideoPlayerPool.shared.model(for: video),
-                                keepPlayingOnDismiss: autoplayVideo,
+                                model: model,
+                                keepPlayingOnDismiss: autoplayVideo || tappedLocalPlay,
                                 sourceFrame: geo.frame(in: .global),
                                 cornerRadius: 12
                             )
@@ -1022,7 +1075,11 @@ struct InlineVideo: View {
                 if !video.gif {
                     HStack(spacing: 6) {
                         CaptionsButton(video: video)
-                        MuteButton(sliderDown: true)
+                        if shouldMountInline {
+                            InlineVideoMuteButton(model: VideoPlayerPool.shared.model(for: video))
+                        } else {
+                            MuteButton(sliderDown: true)
+                        }
                     }
                     .padding(8)
                 }
@@ -1033,8 +1090,34 @@ struct InlineVideo: View {
             }
             .onDisappear {
                 onScreen = false
+                tappedLocalPlay = false
                 coordinator.unregisterInline(token)
+                if !isExpanded && !isInAppPiP {
+                    VideoPlayerPool.shared.existingModel(for: video.url)?.clearLocalUnmute()
+                }
             }
+            .onChange(of: shouldMountInline) { mounted in
+                if !mounted && !isExpanded && !isInAppPiP {
+                    VideoPlayerPool.shared.existingModel(for: video.url)?.clearLocalUnmute()
+                }
+            }
+            .onChange(of: coordinator.activeInlineID) { newID in
+                if tappedLocalPlay, let newID, newID != token {
+                    tappedLocalPlay = false
+                }
+            }
+    }
+}
+
+private struct InlineVideoMuteButton: View {
+    @ObservedObject var model: VideoPlayerModel
+
+    var body: some View {
+        MuteButton(
+            sliderDown: true,
+            locallyUnmuted: model.locallyUnmuted,
+            onClearLocalUnmute: { model.clearLocalUnmute() }
+        )
     }
 }
 
@@ -1209,7 +1292,6 @@ struct VideoViewer: View {
     @State private var dragY: CGFloat = 0
     @State private var note: String?
     @State private var saving = false
-    @State private var restoreMutedOnDismiss = false
     @Environment(\.dismiss) private var envDismiss
 
     private var chromeVisible: Bool { expanded && showControls && dragY == 0 }
@@ -1299,10 +1381,8 @@ struct VideoViewer: View {
             if VideoCoordinator.shared.inAppPiP?.video.url == video.url {
                 VideoCoordinator.shared.inAppPiP = nil
             }
-            if !video.gif && prefs.muted {
-                restoreMutedOnDismiss = true
-                if prefs.volume <= 0.01 { prefs.volume = 0.5 }
-                prefs.muted = false
+            if !video.gif && model.effectiveMuted {
+                model.unmuteLocally()
             }
             model.player.preventsDisplaySleepDuringVideoPlayback = true
             // iOS requires the .playback audio session to be active before swiping home
@@ -1336,9 +1416,8 @@ struct VideoViewer: View {
                 if model.isPiPActive {
                     model.stopPiP()
                 }
-                if restoreMutedOnDismiss {
-                    restoreMutedOnDismiss = false
-                    prefs.muted = true
+                if prefs.muted {
+                    model.clearLocalUnmute()
                 }
                 model.setAutoPiP(false)
                 VideoPrefs.shared.applySession()
@@ -1370,9 +1449,8 @@ struct VideoViewer: View {
             if let onDismiss { onDismiss() } else { envDismiss() }
             return
         }
-        if restoreMutedOnDismiss {
-            restoreMutedOnDismiss = false
-            prefs.muted = true
+        if prefs.muted {
+            model.clearLocalUnmute()
         }
         withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
             expanded = false
@@ -1584,7 +1662,11 @@ struct VideoViewer: View {
                     if video.savable { saveButton }
 
                     CaptionsButton(video: video, size: 34)
-                    MuteButton(size: 34) { scheduleHide() }
+                    MuteButton(
+                        size: 34,
+                        locallyUnmuted: model.locallyUnmuted,
+                        onClearLocalUnmute: { model.clearLocalUnmute() }
+                    ) { scheduleHide() }
                 }
             }
         }
@@ -1752,6 +1834,7 @@ struct InAppPiPOverlay: View {
                     },
                     onClose: {
                         item.model.pause()
+                        item.model.clearLocalUnmute()
                         item.model.setAutoPiP(false)
                         withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                             coordinator.inAppPiP = nil
@@ -1849,8 +1932,14 @@ private struct InAppPiPCard: View {
             .padding(6)
         }
         .overlay(alignment: .bottomTrailing) {
-            Button { prefs.toggleMute() } label: {
-                Image(systemName: prefs.speakerIcon)
+            Button {
+                if prefs.muted && model.locallyUnmuted {
+                    model.clearLocalUnmute()
+                } else {
+                    prefs.toggleMute()
+                }
+            } label: {
+                Image(systemName: prefs.speakerIcon(forMuted: model.effectiveMuted))
                     .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(.white)
                     .frame(width: 24, height: 24)
