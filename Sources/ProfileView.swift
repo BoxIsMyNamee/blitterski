@@ -118,8 +118,15 @@ struct ProfileView: View {
                 Divider()
 
                 if state.loading && state.posts.isEmpty {
-                    ProfileSkeletonList()
-                        .transition(.opacity)
+                    VStack(spacing: 10) {
+                        ProgressView()
+                        Text("Loading posts…")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 48)
+                    .transition(.opacity)
                 } else if let err = state.error, state.posts.isEmpty {
                     VStack(spacing: 10) {
                         Text(err)
@@ -220,7 +227,7 @@ struct ProfileView: View {
                         .clipped()
                 } else {
                     LinearGradient(
-                        colors: [theme.accent.opacity(0.36), theme.accent.opacity(0.10), Color(.secondarySystemBackground)],
+                        colors: [Color.secondary.opacity(0.16), Color.secondary.opacity(0.05)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
@@ -292,6 +299,7 @@ struct ProfileView: View {
                                 .frame(width: 34, height: 34)
                                 .background(Color.secondary.opacity(0.14), in: Circle())
                         }
+                        .buttonStyle(.plain)
                         Link(destination: url) {
                             Image(systemName: "safari")
                                 .font(.subheadline)
@@ -299,6 +307,7 @@ struct ProfileView: View {
                                 .frame(width: 34, height: 34)
                                 .background(Color.secondary.opacity(0.14), in: Circle())
                         }
+                        .buttonStyle(.plain)
                     }
 
                     NetworkBadge(network: p.network)

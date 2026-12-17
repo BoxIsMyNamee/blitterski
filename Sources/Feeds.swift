@@ -797,7 +797,11 @@ final class FeedStore: ObservableObject {
                 st.error = nil
                 registerQuotes(posts)
             case .x:
-                let res = try await xActions.userProfileAndTweets(handle: profile.handle)
+                let res = try await xActions.userProfileAndTweets(handle: profile.handle) { [weak self] p in
+                    guard let self else { return }
+                    self.profiles[pKey] = p
+                    self.profiles[Self.profileKey(for: p)] = p
+                }
                 if let p = res.profile {
                     profiles[pKey] = p
                     profiles[Self.profileKey(for: p)] = p

@@ -67,6 +67,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private var profileCont: CheckedContinuation<(profile: UserProfile?, posts: [Post])?, Never>?
     private var profileToken = UUID()
     private var capturedProfile: UserProfile?
+    private var onProfileCallback: ((UserProfile) -> Void)?
 
     private final class WeakHandler: NSObject, WKScriptMessageHandler {
         weak var target: XActionRunner?
@@ -89,6 +90,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         } else if url.contains("/UserByScreenName") || url.contains("/UserByRestId") {
             if let u = XTimelineParser.parseUserByScreenName(Data(body.utf8)) {
                 capturedProfile = u
+                onProfileCallback?(u)
             }
         } else if url.contains("/UserTweets") {
             handleUserTweets(body: body)
@@ -222,9 +224,9 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 self.profileToken = token
                 self.profileCont = cont
                 trigger()
-                // Nudge past sensitive-profile interstitials or lazy timeline triggers if needed.
+                // Early nudge + DOM scrape at 2.5s and 5.0s so profiles finish quickly even if X's UserTweets GraphQL shape shifts.
                 Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
                     guard let self, self.profileToken == token, self.profileCont != nil else { return }
                     self.webView.evaluateJavaScript("""
                     (function(){
@@ -233,6 +235,21 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                       window.scrollBy(0, 250);
                     })();
                     """, completionHandler: nil)
+                    let domEarly = await self.scrapeProfileTweetsFromDOM(fallbackProfile: self.capturedProfile)
+                    guard self.profileToken == token, self.profileCont != nil else { return }
+                    if !domEarly.isEmpty {
+                        self.finishProfile((self.capturedProfile, domEarly))
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    guard self.profileToken == token, self.profileCont != nil else { return }
+                    let domMid = await self.scrapeProfileTweetsFromDOM(fallbackProfile: self.capturedProfile)
+                    guard self.profileToken == token, self.profileCont != nil else { return }
+                    if !domMid.isEmpty {
+                        self.finishProfile((self.capturedProfile, domMid))
+                    } else if allowProfileOnly, let prof = self.capturedProfile {
+                        self.finishProfile((prof, []))
+                    }
                 }
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
@@ -445,9 +462,13 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     }
 
     /// Loads a Twitter user's profile info and recent posts via the hidden webview.
-    func userProfileAndTweets(handle: String) async throws -> (profile: UserProfile?, posts: [Post]) {
+    func userProfileAndTweets(handle: String, onProfile: ((UserProfile) -> Void)? = nil) async throws -> (profile: UserProfile?, posts: [Post]) {
         await lock.acquire()
-        defer { lock.release() }
+        defer {
+            onProfileCallback = nil
+            lock.release()
+        }
+        onProfileCallback = onProfile
         try Task.checkCancellation()
         attach()
         await XSession.ensureCookies()
@@ -459,7 +480,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         let spaPath = url.path
 
         if isOnX && (webView.url?.path.lowercased() ?? "") != spaPath.lowercased() {
-            let spaResult = await waitForProfile(timeout: 6.0, allowProfileOnly: false) {
+            let spaResult = await waitForProfile(timeout: 3.5, allowProfileOnly: false) {
                 self.webView.evaluateJavaScript(
                     "history.pushState(null, '', \(Self.jsString(spaPath))); window.dispatchEvent(new PopStateEvent('popstate'));",
                     completionHandler: nil
@@ -469,7 +490,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             try Task.checkCancellation()
         }
 
-        let loadResult = await waitForProfile(timeout: 22.0, allowProfileOnly: true) {
+        let loadResult = await waitForProfile(timeout: 10.0, allowProfileOnly: true) {
             self.freshLoad(url)
         }
         try Task.checkCancellation()
