@@ -747,6 +747,7 @@ struct BackupRestoreView: View {
     @State private var showExporter = false
     @State private var showImporter = false
     @State private var pendingRestore: BlitterskiBackup?
+    @State private var pendingFilename: String?
     @State private var busy = false
     @State private var statusMessage: String?
     @State private var errorMessage: String?
@@ -794,6 +795,47 @@ struct BackupRestoreView: View {
                 Text("Move seamlessly from LiveContainer to a standalone install (or a new device) by importing your backup file here.")
             }
 
+            if let b = pendingRestore {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let name = pendingFilename {
+                            Text(name)
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.primary)
+                        }
+                        Text("Ready to restore: \(BackupManager.summary(b)).")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+
+                    Button(role: .destructive) {
+                        let backup = b
+                        pendingRestore = nil
+                        pendingFilename = nil
+                        Task {
+                            busy = true
+                            await BackupManager.restore(backup, store: store, config: config, theme: theme)
+                            busy = false
+                            errorMessage = nil
+                            statusMessage = "Restored: \(BackupManager.summary(backup))."
+                        }
+                    } label: {
+                        Label("Confirm & Restore Now", systemImage: "checkmark.circle.fill")
+                    }
+                    .disabled(busy)
+
+                    Button("Cancel", role: .cancel) {
+                        pendingRestore = nil
+                        pendingFilename = nil
+                    }
+                } header: {
+                    Text("Confirm Restore")
+                } footer: {
+                    Text("This will replace your current accounts and settings with the selected backup.")
+                }
+            }
+
             if let statusMessage {
                 Section {
                     Text(statusMessage)
@@ -826,38 +868,14 @@ struct BackupRestoreView: View {
                 errorMessage = "Export failed: \(err.localizedDescription)"
             }
         }
-        .fileImporter(
-            isPresented: $showImporter,
-            allowedContentTypes: [.json],
-            allowsMultipleSelection: false
-        ) { result in
-            handleImport(result)
-        }
-        .alert(
-            "Restore backup?",
-            isPresented: Binding(
-                get: { pendingRestore != nil },
-                set: { if !$0 { pendingRestore = nil } }
-            )
-        ) {
-            Button("Restore", role: .destructive) {
-                guard let b = pendingRestore else { return }
-                pendingRestore = nil
-                Task {
-                    busy = true
-                    await BackupManager.restore(b, store: store, config: config, theme: theme)
-                    busy = false
-                    errorMessage = nil
-                    statusMessage = "Restored: \(BackupManager.summary(b))."
-                }
+        .sheet(isPresented: $showImporter) {
+            BackupDocumentPicker { result in
+                showImporter = false
+                handleImport(result)
+            } onCancel: {
+                showImporter = false
             }
-            Button("Cancel", role: .cancel) {
-                pendingRestore = nil
-            }
-        } message: {
-            if let b = pendingRestore {
-                Text("This will replace your current accounts and settings with: \(BackupManager.summary(b)).")
-            }
+            .ignoresSafeArea()
         }
     }
 
@@ -876,20 +894,79 @@ struct BackupRestoreView: View {
         busy = false
     }
 
-    private func handleImport(_ result: Result<[URL], Error>) {
+    private func handleImport(_ result: Result<(filename: String, data: Data), Error>) {
         switch result {
         case .failure(let err):
             errorMessage = "Import failed: \(err.localizedDescription)"
-        case .success(let urls):
-            guard let url = urls.first else { return }
+        case .success(let file):
+            do {
+                let backup = try BackupManager.decode(file.data)
+                errorMessage = nil
+                statusMessage = nil
+                pendingFilename = file.filename
+                pendingRestore = backup
+            } catch {
+                errorMessage = "Invalid backup file: \(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+private struct BackupDocumentPicker: UIViewControllerRepresentable {
+    let onPick: (Result<(filename: String, data: Data), Error>) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.json, .plainText, .data],
+            asCopy: true
+        )
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (Result<(filename: String, data: Data), Error>) -> Void
+        let onCancel: () -> Void
+
+        init(
+            onPick: @escaping (Result<(filename: String, data: Data), Error>) -> Void,
+            onCancel: @escaping () -> Void
+        ) {
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let url = urls.first else {
+                onCancel()
+                return
+            }
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             do {
                 let data = try Data(contentsOf: url)
-                let backup = try BackupManager.decode(data)
-                pendingRestore = backup
+                let filename = url.lastPathComponent
+                DispatchQueue.main.async {
+                    self.onPick(.success((filename: filename, data: data)))
+                }
             } catch {
-                errorMessage = "Invalid backup file: \(error.localizedDescription)"
+                DispatchQueue.main.async {
+                    self.onPick(.failure(error))
+                }
+            }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            DispatchQueue.main.async {
+                self.onCancel()
             }
         }
     }

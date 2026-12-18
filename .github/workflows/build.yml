@@ -130,22 +130,51 @@ jobs:
             Blitterski-macOS.zip
 
       - name: Update source.json
+        env:
+          VERSION: 1.0.${{ github.run_number }}
+          BUILD_NUM: ${{ github.run_number }}
         run: |
-          VERSION="1.0.${{ github.run_number }}"
-          DATE="$(date -u +%Y-%m-%d)"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           SIZE="$(stat -f%z Twitter.ipa)"
-          python3 -c "
-          import json
+          DESC="$(git log -1 --pretty=%s)"
+          export DATE SIZE DESC
+          python3 - <<'PY'
+          import json, os
+
+          version = os.environ['VERSION']
+          build_num = os.environ['BUILD_NUM']
+          date = os.environ['DATE']
+          size = int(os.environ['SIZE'])
+          desc = os.environ['DESC'].strip() or f'Build {build_num}'
+          download_url = 'https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa'
+
           with open('source.json', 'r') as f:
               data = json.load(f)
+
+          data['website'] = 'https://github.com/BoxIsMyNamee/blitterski'
           app = data['apps'][0]
-          app['version'] = '$VERSION'
-          app['versionDate'] = '$DATE'
-          app['size'] = int('$SIZE')
+          app['subtitle'] = 'Twitter & Bluesky client'
+          app['version'] = version
+          app['versionDate'] = date
+          app['versionDescription'] = desc
+          app['downloadURL'] = download_url
+          app['size'] = size
+          app['versions'] = [
+              {
+                  'version': version,
+                  'buildVersion': build_num,
+                  'date': date,
+                  'localizedDescription': desc,
+                  'downloadURL': download_url,
+                  'size': size,
+                  'minOSVersion': '16.0',
+              }
+          ]
+
           with open('source.json', 'w') as f:
               json.dump(data, f, indent=2)
               f.write('\n')
-          "
+          PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add source.json
