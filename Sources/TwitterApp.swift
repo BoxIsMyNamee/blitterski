@@ -92,20 +92,6 @@ struct RootView: View {
         return st.loadedOnce && !st.loading
     }
 
-    private var showUndoPill: Bool {
-        guard !showBootSplash, !nav.hideBars, nav.tab == 0,
-              let snap = store.undoRefresh, snap.feed.id == nav.feed else { return false }
-        return true
-    }
-
-    private var undoBottomPadding: CGFloat {
-        #if targetEnvironment(macCatalyst)
-        return 20
-        #else
-        return nav.bottomInset == 0 ? 132 : 128
-        #endif
-    }
-
     var body: some View {
         content
             #if !targetEnvironment(macCatalyst)
@@ -125,14 +111,6 @@ struct RootView: View {
                     Task { await store.loadNotifications(markSeen: true) }
                 } else {
                     Task { await store.refreshUnreadAlerts() }
-                }
-                if let f = config.shown.first(where: { $0.id == nav.feed }) {
-                    Task { await store.refreshIfStale(f) }
-                }
-            }
-            .onChange(of: nav.feed) { feedID in
-                if let snap = store.undoRefresh, snap.feed.id != feedID {
-                    store.dismissUndoRefresh()
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .openAlertsTab)) { _ in
@@ -177,12 +155,6 @@ struct RootView: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
-            .overlay(alignment: .bottom) {
-                if showUndoPill {
-                    undoPillView
-                        .padding(.bottom, undoBottomPadding)
-                }
-            }
             .overlay {
                 if showBootSplash {
                     BootSplashOverlay(
@@ -201,43 +173,12 @@ struct RootView: View {
                 }
             }
             .animation(.easeInOut, value: store.toast)
-            .animation(.spring(response: 0.32, dampingFraction: 0.86), value: showUndoPill)
             .task(id: store.toast) {
                 guard store.toast != nil else { return }
                 try? await Task.sleep(nanoseconds: 4_000_000_000)
                 guard !Task.isCancelled else { return }
                 store.toast = nil
             }
-            .task(id: showUndoPill ? store.undoRefresh?.id : nil) {
-                guard showUndoPill, let activeID = store.undoRefresh?.id else { return }
-                try? await Task.sleep(nanoseconds: 6_500_000_000)
-                guard !Task.isCancelled else { return }
-                if store.undoRefresh?.id == activeID {
-                    store.dismissUndoRefresh()
-                }
-            }
-    }
-
-    private var undoPillView: some View {
-        Button {
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                store.applyUndoRefresh()
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "arrow.uturn.backward")
-                    .font(.caption.weight(.bold))
-                Text("Undo refresh")
-                    .font(.footnote.weight(.semibold))
-            }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .glass(in: Capsule(), interactive: true)
-            .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
-        }
-        .buttonStyle(.plain)
-        .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
     @ViewBuilder private var content: some View {

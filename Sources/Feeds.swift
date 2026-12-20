@@ -121,21 +121,8 @@ final class FeedStore: ObservableObject {
         var lastRefresh = Date.distantPast
     }
 
-    struct UndoRefreshSnapshot: Equatable {
-        let id: UUID
-        let feed: FeedDef
-        let posts: [Post]
-        let bskyCursor: String?
-        let canLoadMore: Bool
-
-        static func == (lhs: UndoRefreshSnapshot, rhs: UndoRefreshSnapshot) -> Bool {
-            lhs.id == rhs.id
-        }
-    }
-
     @Published private(set) var states: [String: State] = [:]
     @Published private(set) var bootstrapped = false
-    @Published var undoRefresh: UndoRefreshSnapshot? = nil
     @Published var xConnected: Bool
     @Published var bskyHandle: String? = nil
     @Published var bskyDID: String? = nil
@@ -232,8 +219,6 @@ final class FeedStore: ObservableObject {
                 do {
                     let r = try await fetchPage(feed, more: false, cursor: nil)
                     let posts = Self.order(Self.unique(r.posts), feed)
-                    let prev = state(for: feed)
-                    let changed = !prev.posts.isEmpty && prev.posts.map(\.id) != posts.map(\.id)
                     update(feed) {
                         $0.posts = posts
                         $0.bskyCursor = r.cursor
@@ -242,15 +227,6 @@ final class FeedStore: ObservableObject {
                         $0.loadedOnce = true
                         $0.lastRefresh = Date()
                         $0.loading = false
-                    }
-                    if changed {
-                        undoRefresh = UndoRefreshSnapshot(
-                            id: UUID(),
-                            feed: feed,
-                            posts: prev.posts,
-                            bskyCursor: prev.bskyCursor,
-                            canLoadMore: prev.canLoadMore
-                        )
                     }
                     Self.writeCache(feed, posts)
                     registerQuotes(posts)
@@ -270,27 +246,6 @@ final class FeedStore: ObservableObject {
         await job.value
     }
 
-    func applyUndoRefresh() {
-        guard let snap = undoRefresh else { return }
-        undoRefresh = nil
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        update(snap.feed) {
-            $0.posts = snap.posts
-            $0.bskyCursor = snap.bskyCursor
-            $0.canLoadMore = snap.canLoadMore
-            $0.error = nil
-            $0.loadedOnce = true
-            $0.loading = false
-            $0.lastRefresh = Date()
-        }
-        Self.writeCache(snap.feed, snap.posts)
-        registerQuotes(snap.posts)
-    }
-
-    func dismissUndoRefresh() {
-        undoRefresh = nil
-    }
-
     /// Quoted posts become real, openable posts (kept in their own hidden list so likes and replies work on them).
     private func registerQuotes(_ posts: [Post]) {
         var st = states["quoted"] ?? State()
@@ -307,13 +262,6 @@ final class FeedStore: ObservableObject {
             st.posts = Array(st.posts.suffix(250))
         }
         states["quoted"] = st
-    }
-
-    /// Pull-to-refresh equivalent for when the app comes back after a while.
-    func refreshIfStale(_ feed: FeedDef, after seconds: TimeInterval = 600) async {
-        let s = state(for: feed)
-        guard s.loadedOnce, Date().timeIntervalSince(s.lastRefresh) > seconds else { return }
-        await refresh(feed)
     }
 
     // MARK: Disk cache (last refresh per feed)
