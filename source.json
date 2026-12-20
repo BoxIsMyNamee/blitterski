@@ -7,22 +7,22 @@
       "name": "Blitterski",
       "bundleIdentifier": "com.boxismynamee.twitterclient",
       "developerName": "BoxIsMyNamee",
-      "version": "1.0.83",
-      "versionDate": "2026-12-18T22:29:31Z",
+      "version": "1.0.84",
+      "versionDate": "2026-12-20T20:01:28Z",
       "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
       "localizedDescription": "Personal Twitter & Bluesky timeline client.",
       "iconURL": "https://raw.githubusercontent.com/BoxIsMyNamee/blitterski/main/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
-      "size": 2276795,
+      "size": 2258282,
       "subtitle": "Twitter & Bluesky client",
-      "versionDescription": "Fix backup JSON restore picker, add Feather versions array, and match Bluesky dark icon",
+      "versionDescription": "Only auto-refresh on cold boot and remove Undo refresh pill",
       "versions": [
         {
-          "version": "1.0.83",
-          "buildVersion": "83",
-          "date": "2026-12-18T22:29:31Z",
-          "localizedDescription": "Fix backup JSON restore picker, add Feather versions array, and match Bluesky dark icon",
+          "version": "1.0.84",
+          "buildVersion": "84",
+          "date": "2026-12-20T20:01:28Z",
+          "localizedDescription": "Only auto-refresh on cold boot and remove Undo refresh pill",
           "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
-          "size": 2276795,
+          "size": 2258282,
           "minOSVersion": "16.0"
         }
       ]
