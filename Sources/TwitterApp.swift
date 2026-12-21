@@ -371,9 +371,12 @@ struct FeedPage: View {
                         Text("Nothing here yet. Connect your accounts in Settings (profile tab).")
                             .font(.footnote).foregroundStyle(.secondary).padding()
                     }
-                    let lastID = state.posts.last?.id
-                    ForEach(state.posts) { p in
-                        row(p, lastID: lastID)
+                    let posts = state.posts
+                    let lastID = posts.last?.id
+                    ForEach(Array(posts.enumerated()), id: \.element.id) { idx, p in
+                        let connectsAbove = idx > 0 && Self.isConnectedReply(parent: posts[idx - 1], child: p)
+                        let connectsBelow = idx + 1 < posts.count && Self.isConnectedReply(parent: p, child: posts[idx + 1])
+                        row(p, lastID: lastID, threadAbove: connectsAbove, threadBelow: connectsBelow)
                     }
                     if state.loading && !state.posts.isEmpty {
                         ProgressView().frame(maxWidth: .infinity).padding()
@@ -406,6 +409,15 @@ struct FeedPage: View {
         }
     }
 
+    private static func isConnectedReply(parent: Post, child: Post) -> Bool {
+        if child.replyParentID == parent.id { return true }
+        if child.network == parent.network && child.isReply {
+            let prefix = "@\(parent.authorHandle.lowercased())"
+            if child.text.lowercased().hasPrefix(prefix) { return true }
+        }
+        return false
+    }
+
     private func prefetchSubtitlesAhead(from index: Int, in posts: [Post]) {
         guard VideoPrefs.shared.captionsEnabled, Translator.shared.hasGeminiKey, !posts.isEmpty else { return }
         let end = min(posts.count, index + 16)
@@ -418,16 +430,23 @@ struct FeedPage: View {
         }
     }
 
-    private func row(_ p: Post, lastID: String?) -> some View {
+    private func row(_ p: Post, lastID: String?, threadAbove: Bool = false, threadBelow: Bool = false) -> some View {
         VStack(spacing: 0) {
             SwipeRow(liked: p.liked,
                      onLike: { Task { await store.toggleLike(p) } }) {
                 PostRow(post: p,
                         onOpen: { open(PostRoute(postID: p.id, focusReply: false)) },
-                        onReply: { open(PostRoute(postID: p.id, focusReply: true)) })
-                    .padding(EdgeInsets(top: 12, leading: 14, bottom: 10, trailing: 14))
+                        onReply: { open(PostRoute(postID: p.id, focusReply: true)) },
+                        threadLineAbove: threadAbove,
+                        threadLineBelow: threadBelow)
+                    .padding(EdgeInsets(top: threadAbove ? 0 : 12,
+                                        leading: 14,
+                                        bottom: threadBelow ? 0 : 10,
+                                        trailing: 14))
             }
-            Divider()
+            if !threadBelow {
+                Divider()
+            }
         }
         .onAppear {
             if isActive && VideoPrefs.shared.captionsEnabled && Translator.shared.hasGeminiKey {

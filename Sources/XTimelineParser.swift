@@ -527,6 +527,21 @@ enum XTimelineParser {
             ?? (r["text"] as? String)
             ?? (dig(r, ["article", "article_results", "result", "title"]) as? String)
             ?? ""
+        // Strip X's hidden leading "@handle " reply prefix when display_text_range starts past 0.
+        var strippedReplyPrefix = false
+        if note == nil,
+           let dtr = (details["display_text_range"] as? [Any]) ?? (legacy["display_text_range"] as? [Any]),
+           dtr.count >= 2,
+           let start = intVal(dtr[0]), start > 0, start <= text.unicodeScalars.count {
+            let scalars = text.unicodeScalars
+            let cutIdx = scalars.index(scalars.startIndex, offsetBy: start)
+            let prefix = String(scalars[..<cutIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let tokens = prefix.split(whereSeparator: { $0.isWhitespace })
+            if !tokens.isEmpty && tokens.allSatisfy({ $0.hasPrefix("@") }) {
+                text = String(scalars[cutIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                strippedReplyPrefix = true
+            }
+        }
         var urlEntities = (r["url_entities"] as? [[String: Any]])
             ?? (dig(legacy, ["entities", "urls"]) as? [[String: Any]])
             ?? (dig(r, ["entities", "urls"]) as? [[String: Any]]) ?? []
@@ -685,8 +700,9 @@ enum XTimelineParser {
 
         let replyTo = (legacy["in_reply_to_status_id_str"] as? String)
             ?? (details["in_reply_to_status_id_str"] as? String)
+            ?? (dig(r, ["reply", "in_reply_to_status_id_str"]) as? String)
             ?? (r["in_reply_to_status_id_str"] as? String)
-        let isReply = (replyTo?.isEmpty == false)
+        let isReply = (replyTo?.isEmpty == false) || strippedReplyPrefix
         let poll = parsePoll(r)
         let cardPreview = (images.isEmpty && videos.isEmpty && poll == nil) ? parseCard(r) : nil
 
