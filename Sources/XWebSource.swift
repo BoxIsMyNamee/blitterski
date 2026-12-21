@@ -266,7 +266,7 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         (function(){
           const out = [];
           const seen = new Set();
-          const arts = document.querySelectorAll('article[data-testid="tweet"]');
+          const arts = document.querySelectorAll('article[data-testid="tweet"], article');
           for (const a of arts) {
             try {
               const badge = Array.from(a.querySelectorAll('span')).some(s => {
@@ -274,7 +274,8 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                 return t === 'Ad' || t === 'Promoted';
               });
               if (badge) continue;
-              const link = a.querySelector('a[href*="/status/"] time')?.closest('a');
+              const link = a.querySelector('a[href*="/status/"] time')?.closest('a')
+                || a.querySelector('a[href*="/status/"]');
               const href = link?.getAttribute('href') || '';
               const m = href.match(/^\\/([^/]+)\\/status\\/(\\d+)/);
               if (!m) continue;
@@ -283,12 +284,14 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
               seen.add(id);
               const nameEl = a.querySelector('[data-testid="User-Name"] span');
               const name = (nameEl?.textContent || handle).trim();
-              const textEl = a.querySelector('[data-testid="tweetText"]');
+              const textEl = a.querySelector('[data-testid="tweetText"]') || a.querySelector('div[lang]');
               const text = (textEl?.innerText || '').trim();
               const dt = a.querySelector('time')?.getAttribute('datetime') || '';
-              const av = a.querySelector('[data-testid="Tweet-User-Avatar"] img')?.src || '';
-              const imgs = Array.from(a.querySelectorAll('[data-testid="tweetPhoto"] img'))
+              const av = a.querySelector('[data-testid="Tweet-User-Avatar"] img')?.src
+                || a.querySelector('img[src*="profile_images"]')?.src || '';
+              const imgs = Array.from(a.querySelectorAll('[data-testid="tweetPhoto"] img, img[src*="pbs.twimg.com/media"]'))
                 .map(i => i.src).filter(Boolean);
+              if (!text && imgs.length === 0) continue;
               const social = a.querySelector('[data-testid="socialContext"]')?.innerText || '';
               out.push({ id, handle, name, text, dt, av, imgs, social });
             } catch (e) {}
@@ -306,11 +309,12 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                   let handle = item["handle"] as? String else { return nil }
             let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? handle
             let text = (item["text"] as? String) ?? ""
+            let imgs = ((item["imgs"] as? [String]) ?? []).compactMap(URL.init(string:))
+            guard !text.isEmpty || !imgs.isEmpty else { return nil }
             let dtStr = (item["dt"] as? String) ?? ""
             let date = dtStr.isEmpty ? Date() : BlueskyClient.parseDate(dtStr)
             let avStr = (item["av"] as? String)?.replacingOccurrences(of: "_normal.", with: "_bigger.")
             let avURL = avStr.flatMap { $0.isEmpty ? nil : URL(string: $0) }
-            let imgs = ((item["imgs"] as? [String]) ?? []).compactMap(URL.init(string:))
             let social = (item["social"] as? String) ?? ""
             let repostedBy = social.lowercased().contains("repost")
                 ? social.replacingOccurrences(of: " reposted", with: "", options: .caseInsensitive)
@@ -334,9 +338,16 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         let js = """
         (function(label){
           const find = () => {
-            const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
-            return tabs.find(t => (t.innerText || '').trim().toLowerCase() === label)
-                || tabs.find(t => (t.innerText || '').toLowerCase().includes(label));
+            const tabs = Array.from(document.querySelectorAll('[role="tab"], [role="tablist"] button, [role="tablist"] a'));
+            const exact = tabs.find(t => (t.innerText || '').trim().toLowerCase() === label);
+            if (exact) return exact;
+            const partial = tabs.find(t => (t.innerText || '').toLowerCase().includes(label));
+            if (partial) return partial;
+            const btns = Array.from(document.querySelectorAll('button, a')).filter(el => {
+              const r = el.getBoundingClientRect();
+              return r.top >= 0 && r.top < 260 && r.width > 20 && r.height > 16;
+            });
+            return btns.find(b => (b.innerText || '').trim().toLowerCase() === label);
           };
           let n = 0;
           const iv = setInterval(() => {

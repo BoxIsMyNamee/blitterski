@@ -107,6 +107,30 @@ enum XTimelineParser {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return "non-json(\(data.count)B)"
         }
+        func firstTweetResult(in obj: Any) -> [String: Any]? {
+            if let arr = obj as? [Any] {
+                for item in arr { if let f = firstTweetResult(in: item) { return f } }
+                return nil
+            }
+            guard let dict = obj as? [String: Any] else { return nil }
+            if isPromoted(dict, entryId: dict["entryId"] as? String) { return nil }
+            if let tr = dict["tweet_results"] as? [String: Any],
+               var r = tr["result"] as? [String: Any],
+               !hasPromotedMetadata(r) {
+                if let inner = r["tweet"] as? [String: Any] { r = inner }
+                return r
+            }
+            for (_, v) in dict {
+                if let f = firstTweetResult(in: v) { return f }
+            }
+            return nil
+        }
+        if let sample = firstTweetResult(in: root) {
+            let rKeys = sample.keys.sorted().prefix(12).joined(separator: ",")
+            let leg = sample["legacy"] as? [String: Any]
+            let lKeys = leg.map { $0.keys.sorted().prefix(10).joined(separator: ",") } ?? "nil"
+            return "r=[\(rKeys)] leg=[\(lKeys)]"
+        }
         let topKeys = root.keys.sorted().prefix(4).joined(separator: ",")
         let ins = (dig(root, ["data", "home", "home_timeline_urt", "instructions"]) as? [[String: Any]])
             ?? findInstructions(in: root)
@@ -359,9 +383,12 @@ enum XTimelineParser {
         if let rt = dig(r, ["legacy", "retweeted_status_result", "result"]) as? [String: Any] {
             repostedBy = displayName(of: r)
             r = (rt["tweet"] as? [String: Any]) ?? rt
+        } else if let rt = dig(r, ["retweeted_status_result", "result"]) as? [String: Any] {
+            repostedBy = displayName(of: r)
+            r = (rt["tweet"] as? [String: Any]) ?? rt
         }
-        guard let legacy = r["legacy"] as? [String: Any],
-              let id = (r["rest_id"] as? String) ?? (legacy["id_str"] as? String),
+        let legacy = (r["legacy"] as? [String: Any]) ?? [:]
+        guard let id = (r["rest_id"] as? String) ?? (legacy["id_str"] as? String) ?? (r["id_str"] as? String),
               !id.isEmpty else { return nil }
 
         let user = dig(r, ["core", "user_results", "result"]) as? [String: Any] ?? [:]
@@ -371,10 +398,17 @@ enum XTimelineParser {
         let rawAvatar = (dig(user, ["avatar", "image_url"]) as? String) ?? (ulegacy["profile_image_url_https"] as? String)
         let avatar = rawAvatar?.replacingOccurrences(of: "_normal.", with: "_bigger.")
 
-        // Text: long-form note if present, then expand t.co links and drop media links.
+        // Text: long-form note if present, then legacy.full_text or modern top-level text fields.
         let note = dig(r, ["note_tweet", "note_tweet_results", "result"]) as? [String: Any]
-        var text = (note?["text"] as? String) ?? (legacy["full_text"] as? String) ?? ""
-        var urlEntities = (dig(legacy, ["entities", "urls"]) as? [[String: Any]]) ?? []
+        var text = (note?["text"] as? String)
+            ?? (legacy["full_text"] as? String)
+            ?? (legacy["text"] as? String)
+            ?? (r["full_text"] as? String)
+            ?? (r["text"] as? String)
+            ?? (dig(r, ["article", "article_results", "result", "title"]) as? String)
+            ?? ""
+        var urlEntities = (dig(legacy, ["entities", "urls"]) as? [[String: Any]])
+            ?? (dig(r, ["entities", "urls"]) as? [[String: Any]]) ?? []
         if let n = note, let more = dig(n, ["entity_set", "urls"]) as? [[String: Any]] { urlEntities += more }
         // Quoted tweet, shown as a card instead of a trailing link.
         var quote: QuotedPost?
@@ -400,7 +434,9 @@ enum XTimelineParser {
         }
 
         let media = (dig(legacy, ["extended_entities", "media"]) as? [[String: Any]])
-            ?? (dig(legacy, ["entities", "media"]) as? [[String: Any]]) ?? []
+            ?? (dig(legacy, ["entities", "media"]) as? [[String: Any]])
+            ?? (dig(r, ["extended_entities", "media"]) as? [[String: Any]])
+            ?? (dig(r, ["entities", "media"]) as? [[String: Any]]) ?? []
         var images: [URL] = []
         var videos: [PostVideo] = []
         var imageRatio: CGFloat?
@@ -442,22 +478,28 @@ enum XTimelineParser {
         }
         text = decodeEntities(text).trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let date = (legacy["created_at"] as? String).flatMap(parseTwitterDate) ?? Date()
+        let rawDate = (legacy["created_at"] as? String) ?? (r["created_at"] as? String)
+        let date = rawDate.flatMap(parseTwitterDate) ?? Date()
 
-        let replyTo = legacy["in_reply_to_status_id_str"] as? String
+        let replyTo = (legacy["in_reply_to_status_id_str"] as? String) ?? (r["in_reply_to_status_id_str"] as? String)
         let isReply = (replyTo?.isEmpty == false)
         let poll = parsePoll(r)
         let cardPreview = (images.isEmpty && videos.isEmpty && poll == nil) ? parseCard(r) : nil
 
+        // Reject empty ghost stubs (e.g. minimal tweet references with no text, media, quote, poll, or card).
+        if text.isEmpty && images.isEmpty && videos.isEmpty && quote == nil && poll == nil && cardPreview == nil {
+            return nil
+        }
+
         return Post(id: id, network: .x, authorHandle: handle, authorName: name,
                     avatarURL: avatar.flatMap(URL.init(string:)), text: text, createdAt: date,
-                    replyCount: legacy["reply_count"] as? Int ?? 0,
-                    repostCount: legacy["retweet_count"] as? Int ?? 0,
-                    likeCount: legacy["favorite_count"] as? Int ?? 0,
+                    replyCount: intVal(legacy["reply_count"]) ?? intVal(r["reply_count"]) ?? 0,
+                    repostCount: intVal(legacy["retweet_count"]) ?? intVal(r["retweet_count"]) ?? 0,
+                    likeCount: intVal(legacy["favorite_count"]) ?? intVal(r["favorite_count"]) ?? 0,
                     images: images, videos: videos, quote: quote, imageRatio: imageRatio, repostedBy: repostedBy,
                     url: URL(string: "https://x.com/\(handle)/status/\(id)"),
-                    liked: legacy["favorited"] as? Bool ?? false,
-                    reposted: legacy["retweeted"] as? Bool ?? false,
+                    liked: (legacy["favorited"] as? Bool) ?? (r["favorited"] as? Bool) ?? false,
+                    reposted: (legacy["retweeted"] as? Bool) ?? (r["retweeted"] as? Bool) ?? false,
                     isReply: isReply,
                     linkPreview: cardPreview,
                     replyParentID: isReply ? replyTo : nil,
