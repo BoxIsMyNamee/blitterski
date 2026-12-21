@@ -314,8 +314,10 @@ struct ProfileView: View {
                         .frame(width: 34, height: 34)
                         .background(Color.secondary.opacity(0.14), in: Circle())
 
-                    if p.network == .bluesky, let did = p.did, !did.isEmpty,
-                       store.bskyDID != nil, did != store.bskyDID {
+                    let canFollowBsky = p.network == .bluesky && (p.did?.isEmpty == false)
+                        && store.bskyDID != nil && p.did != store.bskyDID
+                    let canFollowX = p.network == .x && store.xConnected && !p.handle.isEmpty
+                    if canFollowBsky || canFollowX {
                         Button {
                             Task { await store.toggleFollow(p) }
                         } label: {

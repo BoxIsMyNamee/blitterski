@@ -93,9 +93,9 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         webView.navigationDelegate = self
         ucc.add(WeakHandler(self), name: "xcapture")
 
-        // The hidden timeline webview only needs GraphQL JSON, not images/videos/fonts.
+        // The hidden timeline webview only needs GraphQL JSON (and tiny profile_images if DOM fallback runs).
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "xweb-block-media",
+            forIdentifier: "xweb-block-media-v2",
             encodedContentRuleList: Self.blockMediaRules
         ) { [weak self] list, _ in
             guard let list else { return }
@@ -117,6 +117,12 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
           "resource-type": ["image", "media", "font"]
         },
         "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "profile_images"
+        },
+        "action": { "type": "ignore-previous-rules" }
       }
     ]
     """

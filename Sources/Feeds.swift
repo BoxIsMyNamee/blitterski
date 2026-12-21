@@ -755,16 +755,28 @@ final class FeedStore: ObservableObject {
                 st.error = nil
                 registerQuotes(posts)
             case .x:
+                let existing = profiles[pKey] ?? profile
                 let res = try await xActions.userProfileAndTweets(handle: profile.handle) { [weak self] p in
                     guard let self else { return }
-                    self.profiles[pKey] = p
-                    self.profiles[Self.profileKey(for: p)] = p
+                    let merged = Self.mergeProfile(p, fallback: self.profiles[pKey] ?? existing)
+                    self.profiles[pKey] = merged
+                    self.profiles[Self.profileKey(for: merged)] = merged
                 }
                 if let p = res.profile {
-                    profiles[pKey] = p
-                    profiles[Self.profileKey(for: p)] = p
+                    let merged = Self.mergeProfile(p, fallback: profiles[pKey] ?? existing)
+                    profiles[pKey] = merged
+                    profiles[Self.profileKey(for: merged)] = merged
                 }
-                let posts = Self.unique(res.posts)
+                let resolvedAvatar = (profiles[pKey] ?? existing).avatarURL
+                let targetHandle = profile.handle.lowercased()
+                let posts = Self.unique(res.posts).map { post -> Post in
+                    guard post.avatarURL == nil,
+                          let av = resolvedAvatar,
+                          post.authorHandle.lowercased() == targetHandle else { return post }
+                    var copy = post
+                    copy.avatarURL = av
+                    return copy
+                }
                 st.posts = posts
                 st.canLoadMore = false
                 st.error = nil
@@ -1126,12 +1138,64 @@ final class FeedStore: ObservableObject {
         if !failures.isEmpty { throw AppError(message: failures.joined(separator: "\n")) }
     }
 
+    private static func mergeProfile(_ incoming: UserProfile, fallback: UserProfile) -> UserProfile {
+        UserProfile(
+            id: incoming.id.isEmpty ? fallback.id : incoming.id,
+            network: incoming.network,
+            handle: incoming.handle.isEmpty ? fallback.handle : incoming.handle,
+            name: (incoming.name.isEmpty || incoming.name.lowercased() == incoming.handle.lowercased())
+                && !fallback.name.isEmpty ? fallback.name : incoming.name,
+            avatarURL: incoming.avatarURL ?? fallback.avatarURL,
+            bio: incoming.bio.isEmpty ? fallback.bio : incoming.bio,
+            followersCount: incoming.followersCount ?? fallback.followersCount,
+            followingCount: incoming.followingCount ?? fallback.followingCount,
+            postsCount: incoming.postsCount ?? fallback.postsCount,
+            bannerURL: incoming.bannerURL ?? fallback.bannerURL,
+            verified: incoming.verified || fallback.verified,
+            did: incoming.did ?? fallback.did,
+            followingURI: incoming.followingURI ?? fallback.followingURI,
+            followedBy: incoming.followedBy || fallback.followedBy
+        )
+    }
+
     func toggleFollow(_ profile: UserProfile) async {
-        guard profile.network == .bluesky, let did = profile.did, !did.isEmpty else { return }
         let pKey = Self.profileKey(for: profile)
         let cur = resolvedProfile(profile)
         let wasFollowing = cur.followingURI
         haptic()
+
+        if profile.network == .x {
+            guard xConnected else {
+                toast = "Connect Twitter in Settings first"
+                return
+            }
+            let wantFollow = (wasFollowing == nil)
+            var optimistic = cur
+            if wantFollow {
+                optimistic.followingURI = "x:following"
+                if let f = optimistic.followersCount { optimistic.followersCount = f + 1 }
+            } else {
+                optimistic.followingURI = nil
+                if let f = optimistic.followersCount { optimistic.followersCount = max(0, f - 1) }
+            }
+            profiles[pKey] = optimistic
+            profiles["x:\(cur.handle.lowercased())"] = optimistic
+
+            let clean = cur.handle.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "@", with: "")
+            guard let url = URL(string: "https://x.com/\(clean)") else { return }
+            do {
+                try await xActions.run(.follow(wantFollow), statusURL: url)
+                toast = wantFollow ? "Following @\(cur.handle)" : "Unfollowed @\(cur.handle)"
+            } catch {
+                profiles[pKey] = cur
+                profiles["x:\(cur.handle.lowercased())"] = cur
+                toast = "Couldn't update follow: \(error.localizedDescription)"
+            }
+            return
+        }
+
+        guard profile.network == .bluesky, let did = profile.did, !did.isEmpty else { return }
 
         var optimistic = cur
         if wasFollowing != nil {

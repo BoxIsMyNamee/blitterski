@@ -7,6 +7,7 @@ enum XAction {
     case reply(String)
     case post(String)
     case notInterested
+    case follow(Bool)    // true = follow, false = unfollow
 }
 
 /// Performs write actions on X by driving x.com in a second hidden webview, using the
@@ -31,9 +32,10 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         webView.navigationDelegate = self
         conf.userContentController.add(WeakHandler(self), name: "xdetail")
 
-        // The hidden webview never needs to download images, videos, or custom fonts.
+        // The hidden webview never needs large media or custom fonts, but allow tiny profile_images
+        // so React Avatar components don't fire onerror and strip avatar <img> tags from the DOM.
         WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "xactions-block-media",
+            forIdentifier: "xactions-block-media-v2",
             encodedContentRuleList: Self.blockMediaRules
         ) { [weak self] list, _ in
             guard let list else { return }
@@ -51,6 +53,12 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
           "resource-type": ["image", "media", "font"]
         },
         "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "profile_images"
+        },
+        "action": { "type": "ignore-previous-rules" }
       }
     ]
     """
@@ -345,8 +353,17 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
           const bio = (bioEl?.innerText || '').trim();
           const nameEl = document.querySelector('[data-testid="UserName"] span');
           const name = (nameEl?.textContent || '').trim();
+          const btns = Array.from(document.querySelectorAll('main button, main [role="button"]'));
+          const isFollowing = !!(
+            document.querySelector('[data-testid$="-unfollow"]') ||
+            btns.find(b => {
+              const al = (b.getAttribute('aria-label') || '').trim();
+              const tx = (b.innerText || '').trim();
+              return /^following\\s+@/i.test(al) || /^following$/i.test(tx);
+            })
+          );
           if (!av && !bio && !name) return '';
-          return JSON.stringify({ handle: h, name: name || h, av, ban, bio });
+          return JSON.stringify({ handle: h, name: name || h, av, ban, bio, isFollowing });
         })(\(Self.jsString(handle)));
         """
         guard let raw = (try? await webView.evaluateJavaScript(js)) as? String,
@@ -360,6 +377,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         let av = (d["av"] as? String)?.replacingOccurrences(of: "_normal.", with: "_400x400.")
         let ban = (d["ban"] as? String)
         let bio = (d["bio"] as? String) ?? ""
+        let isFollowing = (d["isFollowing"] as? Bool) ?? false
         return UserProfile(
             id: "x:\(h.lowercased())",
             network: .x,
@@ -367,7 +385,8 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             name: name,
             avatarURL: av.flatMap { $0.isEmpty ? nil : URL(string: $0) },
             bio: bio,
-            bannerURL: ban.flatMap { $0.isEmpty ? nil : URL(string: $0) }
+            bannerURL: ban.flatMap { $0.isEmpty ? nil : URL(string: $0) },
+            followingURI: isFollowing ? "x:following" : nil
         )
     }
 
@@ -735,15 +754,16 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         case .reply(let t): op = "reply"; text = t
         case .post(let t): op = "post"; text = t; target = URL(string: "https://x.com/compose/post")
         case .notInterested: op = "notInterested"
+        case .follow(let on): op = on ? "follow" : "unfollow"
         }
         guard let target else { throw XError.badResponse }
 
         // Tweet id for finding the right article on the status page.
         let id = statusURL?.lastPathComponent ?? ""
 
-        // If the hidden webview is already on this status page (e.g. from loading replies),
+        // If the hidden webview is already on this status/profile page,
         // run the action immediately without reloading the page.
-        let samePage = (target.path != "/compose/post") && (webView.url?.path == target.path)
+        let samePage = (target.path != "/compose/post") && (webView.url?.path.lowercased() == target.path.lowercased())
         if !samePage {
             await load(target)
         }
@@ -833,6 +853,40 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     if (op === 'post') {
       if (!(await typeInto(text))) return 'editor-not-found';
       return await submit();
+    }
+
+    if (op === 'follow' || op === 'unfollow') {
+      const findFollowBtn = (wantFollow) => {
+        const scope = document.querySelector('main') || document;
+        const direct = scope.querySelector(wantFollow ? '[data-testid$="-follow"]' : '[data-testid$="-unfollow"]');
+        if (direct) return direct;
+        const btns = Array.from(scope.querySelectorAll('button, [role="button"]'));
+        return btns.find(b => {
+          const al = (b.getAttribute('aria-label') || '').trim();
+          const tx = (b.innerText || '').trim();
+          if (wantFollow) {
+            return /^follow\s+@/i.test(al) || /^follow$/i.test(tx);
+          } else {
+            return /^following\s+@/i.test(al) || /^following$/i.test(tx);
+          }
+        }) || null;
+      };
+      const target = await waitFor(() => findFollowBtn(op === 'follow') || findFollowBtn(op !== 'follow'), 10000);
+      if (!target) return 'follow-button-not-found';
+      const exact = findFollowBtn(op === 'follow');
+      if (!exact) return 'already';
+      clickEl(exact);
+      if (op === 'unfollow') {
+        const confirm = await waitFor(() => {
+          const direct = document.querySelector('[data-testid="confirmationSheetConfirm"]');
+          if (direct) return direct;
+          const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
+          return btns.find(b => /^unfollow$/i.test((b.innerText || '').trim())) || null;
+        }, 4000);
+        if (confirm) confirm.click();
+      }
+      await sleep(800);
+      return 'ok';
     }
 
     const findActionBtn = (root, kind) => {

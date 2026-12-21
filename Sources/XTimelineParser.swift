@@ -466,6 +466,9 @@ enum XTimelineParser {
             ?? intVal(counts["statuses_count"])
             ?? intVal(counts["tweets"])
             ?? intVal(u["statuses_count"])
+        let rel = u["relationship_perspectives"] as? [String: Any] ?? [:]
+        let isFollowing = (rel["following"] as? Bool) ?? (legacy["following"] as? Bool) ?? (u["following"] as? Bool) ?? false
+        let isFollowedBy = (rel["followed_by"] as? Bool) ?? (legacy["followed_by"] as? Bool) ?? (u["followed_by"] as? Bool) ?? false
         return UserProfile(
             id: "x:\(id)",
             network: .x,
@@ -477,7 +480,9 @@ enum XTimelineParser {
             followingCount: following,
             postsCount: posts,
             bannerURL: banner,
-            verified: (u["is_blue_verified"] as? Bool) ?? (legacy["verified"] as? Bool) ?? false
+            verified: (u["is_blue_verified"] as? Bool) ?? (legacy["verified"] as? Bool) ?? false,
+            followingURI: isFollowing ? "x:following" : nil,
+            followedBy: isFollowedBy
         )
     }
 
