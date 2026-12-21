@@ -7,22 +7,22 @@
       "name": "Blitterski",
       "bundleIdentifier": "com.boxismynamee.twitterclient",
       "developerName": "BoxIsMyNamee",
-      "version": "1.0.86",
-      "versionDate": "2026-12-21T00:58:53Z",
+      "version": "1.0.87",
+      "versionDate": "2026-12-21T01:09:14Z",
       "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
       "localizedDescription": "Personal Twitter & Bluesky timeline client.",
       "iconURL": "https://raw.githubusercontent.com/BoxIsMyNamee/blitterski/main/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
-      "size": 2267653,
+      "size": 2273430,
       "subtitle": "Twitter & Bluesky client",
-      "versionDescription": "Add DOM fallback, Safari 18.4 UA, and diagnostic errors to XWebSource",
+      "versionDescription": "Fix NSNull promotedMetadata rejection and add recursive tweet_results fallback",
       "versions": [
         {
-          "version": "1.0.86",
-          "buildVersion": "86",
-          "date": "2026-12-21T00:58:53Z",
-          "localizedDescription": "Add DOM fallback, Safari 18.4 UA, and diagnostic errors to XWebSource",
+          "version": "1.0.87",
+          "buildVersion": "87",
+          "date": "2026-12-21T01:09:14Z",
+          "localizedDescription": "Fix NSNull promotedMetadata rejection and add recursive tweet_results fallback",
           "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
-          "size": 2267653,
+          "size": 2273430,
           "minOSVersion": "16.0"
         }
       ]
