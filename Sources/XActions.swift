@@ -567,9 +567,26 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             }
             return '';
           };
-          const arts = document.querySelectorAll('article[data-testid="tweet"], article');
-          for (const a of arts) {
+          // Find the vertical position of any "Discover more" heading so we stop before unrelated recommended tweets.
+          let discoverTop = Infinity;
+          for (const h of document.querySelectorAll('h2, span, div[dir="ltr"]')) {
+            const t = (h.textContent || '').trim().toLowerCase();
+            if (t === 'discover more' || t === 'more posts') {
+              const r = h.getBoundingClientRect();
+              if (r.top > 0 && r.top < discoverTop) discoverTop = r.top;
+            }
+          }
+          const arts = Array.from(document.querySelectorAll('article[data-testid="tweet"], article'));
+          const focalIdx = arts.findIndex(a => !!a.querySelector('a[href*="/status/' + focalID + '"]'));
+          for (let i = 0; i < arts.length; i++) {
+            const a = arts[i];
             try {
+              const rect = a.getBoundingClientRect();
+              if (rect.top >= discoverTop) break;
+              if (i === focalIdx || (focalIdx === -1 && i === 0)) {
+                sawFocal = true;
+                continue;
+              }
               const link = a.querySelector('a[href*="/status/"] time')?.closest('a')
                 || a.querySelector('a[href*="/status/"]');
               const href = link?.getAttribute('href') || '';

@@ -536,7 +536,10 @@ enum XTimelineParser {
         var quote: QuotedPost?
         var quoteID: String?
         if var q = (dig(r, ["quoted_status_result", "result"]) as? [String: Any])
-            ?? (dig(r, ["quoted_status_results", "result"]) as? [String: Any]) {
+            ?? (dig(r, ["quoted_status_results", "result"]) as? [String: Any])
+            ?? (dig(r, ["quoted_tweet_results", "result"]) as? [String: Any])
+            ?? (dig(r, ["legacy", "quoted_status_result", "result"]) as? [String: Any])
+            ?? (dig(r, ["legacy", "quoted_status_results", "result"]) as? [String: Any]) {
             if let inner = q["tweet"] as? [String: Any] { q = inner }
             if let qp = post(from: q) {
                 quote = QuotedPost(name: qp.authorName, handle: qp.authorHandle, avatar: qp.avatarURL, text: qp.text,
@@ -563,7 +566,10 @@ enum XTimelineParser {
         if let m2 = r["media_entities2"] as? [[String: Any]], !m2.isEmpty {
             media = m2
         } else if let m2Dict = r["media_entities2"] as? [String: Any],
-                  let items = (m2Dict["media"] as? [[String: Any]]) ?? (m2Dict["items"] as? [[String: Any]]) {
+                  let items = (m2Dict["media"] as? [[String: Any]])
+                    ?? (m2Dict["items"] as? [[String: Any]])
+                    ?? (m2Dict["entities"] as? [[String: Any]])
+                    ?? (m2Dict["results"] as? [[String: Any]]) {
             media = items
         } else {
             media = (dig(legacy, ["extended_entities", "media"]) as? [[String: Any]])
@@ -579,7 +585,10 @@ enum XTimelineParser {
             if let short = (m["url"] as? String) ?? (m["short_url"] as? String) {
                 text = text.replacingOccurrences(of: short, with: "")
             }
-            let info = (m["media_info"] as? [String: Any]) ?? m
+            let info = (m["media_info"] as? [String: Any])
+                ?? (dig(m, ["media_results", "result"]) as? [String: Any])
+                ?? (m["media"] as? [String: Any])
+                ?? m
             let rawType = (m["type"] as? String) ?? (info["__typename"] as? String) ?? ""
             let lowerType = rawType.lowercased()
             let isVideoType = lowerType == "video" || lowerType == "animated_gif"
@@ -627,7 +636,9 @@ enum XTimelineParser {
                 ?? (info["original_img_url"] as? String)
                 ?? (info["media_url_https"] as? String)
                 ?? (m["original_img_url"] as? String)
-            if let s = imgStr, let u = URL(string: s) {
+                ?? (info["image_url"] as? String)
+                ?? findURLString(in: m, containing: "pbs.twimg.com/media/")
+            if let s = imgStr, let u = URL(string: s), !images.contains(u) {
                 if images.isEmpty {
                     if let w = (dig(m, ["original_info", "width"]) as? Double) ?? (info["original_img_width"] as? Double),
                        let h = (dig(m, ["original_info", "height"]) as? Double) ?? (info["original_img_height"] as? Double),
@@ -637,6 +648,22 @@ enum XTimelineParser {
                 }
                 images.append(u)
             }
+        }
+        // Fallback: if Relay media_entities2 used an unexpected nested shape, scan it directly for media URLs.
+        if images.isEmpty && videos.isEmpty, let m2Any = r["media_entities2"] {
+            var foundImgs: [String] = []
+            func scanMedia(_ obj: Any, depth: Int) {
+                guard depth < 8 else { return }
+                if let s = obj as? String, s.hasPrefix("http"), s.contains("pbs.twimg.com/media/") {
+                    if !foundImgs.contains(s) { foundImgs.append(s) }
+                } else if let dict = obj as? [String: Any] {
+                    for (_, v) in dict { scanMedia(v, depth: depth + 1) }
+                } else if let arr = obj as? [Any] {
+                    for item in arr { scanMedia(item, depth: depth + 1) }
+                }
+            }
+            scanMedia(m2Any, depth: 0)
+            images = foundImgs.compactMap(URL.init(string:))
         }
         text = decodeEntities(text).trimmingCharacters(in: .whitespacesAndNewlines)
         if !images.isEmpty || !videos.isEmpty || quote != nil {
