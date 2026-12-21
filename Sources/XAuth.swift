@@ -7,7 +7,7 @@ struct XCredentials: Codable {
 }
 
 /// Shared so the login webview and the timeline webview look like the same browser.
-let xUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+let xUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"
 
 enum XSession {
     static let key = "x.credentials"

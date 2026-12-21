@@ -35,24 +35,33 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     private var pending: CheckedContinuation<[Post], Error>?
     private var pendingToken = UUID()
     private var triedTab = false
+    private var seenOps: [String] = []
+    private var lastEmptyNote: String?
 
     private static let hook = """
     (function(){
-      const post = (url, body) => window.webkit.messageHandlers.xcapture.postMessage({url: url, body: body});
-      const wanted = u => /\\/graphql\\/[^/]+\\/(HomeLatestTimeline|HomeTimeline)/.test(u || '');
+      const post = (url, body, status) => window.webkit.messageHandlers.xcapture.postMessage({url: url, body: body, status: status || 0});
+      const isGql = u => /\\/graphql\\/[^/]+\\//.test(u || '');
+      const wanted = u => /\\/graphql\\/[^/]+\\/(HomeLatestTimeline|HomeTimeline)/i.test(u || '');
       const of = window.fetch;
       window.fetch = async function(...args) {
         const res = await of.apply(this, args);
         try {
           const u = (typeof args[0] === 'string') ? args[0] : (args[0] && args[0].url);
-          if (wanted(u)) res.clone().text().then(t => post(u, t));
+          if (wanted(u)) res.clone().text().then(t => post(u, t, res.status));
+          else if (isGql(u)) post(u, '', res.status);
         } catch (e) {}
         return res;
       };
       const oo = XMLHttpRequest.prototype.open;
       XMLHttpRequest.prototype.open = function(m, u) {
         this.__u = u;
-        this.addEventListener('load', () => { try { if (wanted(this.__u)) post(this.__u, this.responseText); } catch (e) {} });
+        this.addEventListener('load', () => {
+          try {
+            if (wanted(this.__u)) post(this.__u, this.responseText, this.status);
+            else if (isGql(this.__u)) post(this.__u, '', this.status);
+          } catch (e) {}
+        });
         return oo.apply(this, arguments);
       };
     })();
@@ -65,7 +74,8 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             guard let d = m.body as? [String: Any],
                   let url = d["url"] as? String,
                   let body = d["body"] as? String else { return }
-            Task { @MainActor in self.target?.handle(url: url, body: body) }
+            let status = d["status"] as? Int ?? 0
+            Task { @MainActor in self.target?.handle(url: url, body: body, status: status) }
         }
     }
 
@@ -122,7 +132,7 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     }
 
     /// Fetch a page of posts. `loadMore` scrolls the hidden page to make X request the next page.
-    /// If X's hidden infinite scroll stalls or the WebContent process died, automatically reloads x.com/home.
+    /// Falls back to scraping rendered DOM tweets if GraphQL hasn't delivered posts.
     func fetch(_ op: XOp, loadMore: Bool) async throws -> [Post] {
         await lock.acquire()
         defer { lock.release() }
@@ -137,6 +147,8 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             pending = cont
             pendingToken = token
             triedTab = false
+            seenOps = []
+            lastEmptyNote = nil
             if initialReload {
                 webView.load(URLRequest(url: URL(string: "https://x.com/home")!))
             } else {
@@ -144,10 +156,8 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             }
             Task { @MainActor [weak self] in
                 var isReloading = initialReload
-                // X's infinite scroll sometimes ignores a single scroll or stalls after several pages;
-                // nudge it first, then auto-reload x.com/home if scrolling stops triggering GraphQL.
-                for i in 0..<7 {
-                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                for i in 0..<5 {
+                    try? await Task.sleep(nanoseconds: 3_500_000_000)
                     guard let self, self.pendingToken == token, self.pending != nil else { return }
                     let path = self.webView.url?.path.lowercased() ?? ""
                     if path.contains("/login") || path.contains("/i/flow/login") {
@@ -159,7 +169,7 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                         return
                     }
                     if isReloading {
-                        if !self.triedTab || i == 2 || i == 4 {
+                        if !self.triedTab || i == 2 {
                             self.triedTab = true
                             self.clickTab(self.wanted)
                         }
@@ -174,17 +184,31 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                         })();
                         """, completionHandler: nil)
                     } else if i == 2 {
-                        // Infinite scroll stalled after 3 tries: reload x.com/home fresh so tweets recover.
                         isReloading = true
                         self.currentOp = nil
                         self.triedTab = false
                         self.webView.load(URLRequest(url: URL(string: "https://x.com/home")!))
                     }
+
+                    // DOM fallback at ~7s and ~14s if GraphQL didn't produce tweets.
+                    if i == 2 || i == 4 {
+                        let domPosts = await self.scrapeTimelineFromDOM()
+                        guard self.pendingToken == token, let p = self.pending else { return }
+                        if !domPosts.isEmpty {
+                            self.pending = nil
+                            self.currentOp = op
+                            p.resume(returning: domPosts)
+                            return
+                        }
+                    }
                 }
                 if let self, self.pendingToken == token, let p = self.pending {
                     self.currentOp = nil
                     self.pending = nil
-                    p.resume(throwing: XError.timeout)
+                    let curURL = self.webView.url?.absoluteString ?? "none"
+                    let ops = self.seenOps.isEmpty ? "none" : self.seenOps.prefix(5).joined(separator: ", ")
+                    let extra = self.lastEmptyNote.map { "; \($0)" } ?? ""
+                    p.resume(throwing: XError.detail("Twitter timed out (url: \(curURL); ops: \(ops)\(extra)). Try again."))
                 }
             }
         }
@@ -196,22 +220,26 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {}
 
-    private func handle(url: String, body: String) {
-        guard let m = url.range(of: #"/graphql/[^/]+/(HomeLatestTimeline|HomeTimeline)"#, options: .regularExpression)
-        else { return }
+    private func handle(url: String, body: String, status: Int) {
+        guard let m = url.range(of: #"/graphql/[^/]+/([^/?]+)"#, options: .regularExpression) else { return }
         let opName = String(url[m]).split(separator: "/").last.map(String.init) ?? ""
+        let tag = "\(opName):\(status)"
+        if seenOps.count < 8 && !seenOps.contains(tag) { seenOps.append(tag) }
+
         guard let op = XOp(rawValue: opName) else { return }
 
         if op == wanted {
-            guard pending != nil, let data = body.data(using: .utf8) else { return }
+            guard pending != nil, let data = body.data(using: .utf8), !data.isEmpty else { return }
             let token = pendingToken
             Task.detached(priority: .userInitiated) { [weak self] in
                 do {
                     let posts = try XTimelineParser.parse(data)
                     await MainActor.run {
                         guard let self, self.pendingToken == token, let cont = self.pending else { return }
-                        // Ignore empty/cursor-only prefetch responses so a real timeline response can fulfill it.
-                        guard !posts.isEmpty else { return }
+                        guard !posts.isEmpty else {
+                            self.lastEmptyNote = "\(opName) \(status) parsed 0 (\(data.count)B)"
+                            return
+                        }
                         self.pending = nil
                         self.currentOp = op
                         cont.resume(returning: posts)
@@ -229,6 +257,76 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             // The page opened on the other tab ("For you" vs "Following"). Click ours.
             triedTab = true
             clickTab(wanted)
+        }
+    }
+
+    /// Fallback: if GraphQL interception missed or changed schema, scrape rendered tweets from the DOM.
+    private func scrapeTimelineFromDOM() async -> [Post] {
+        let js = """
+        (function(){
+          const out = [];
+          const seen = new Set();
+          const arts = document.querySelectorAll('article[data-testid="tweet"]');
+          for (const a of arts) {
+            try {
+              const badge = Array.from(a.querySelectorAll('span')).some(s => {
+                const t = (s.textContent || '').trim();
+                return t === 'Ad' || t === 'Promoted';
+              });
+              if (badge) continue;
+              const link = a.querySelector('a[href*="/status/"] time')?.closest('a');
+              const href = link?.getAttribute('href') || '';
+              const m = href.match(/^\\/([^/]+)\\/status\\/(\\d+)/);
+              if (!m) continue;
+              const handle = m[1], id = m[2];
+              if (seen.has(id)) continue;
+              seen.add(id);
+              const nameEl = a.querySelector('[data-testid="User-Name"] span');
+              const name = (nameEl?.textContent || handle).trim();
+              const textEl = a.querySelector('[data-testid="tweetText"]');
+              const text = (textEl?.innerText || '').trim();
+              const dt = a.querySelector('time')?.getAttribute('datetime') || '';
+              const av = a.querySelector('[data-testid="Tweet-User-Avatar"] img')?.src || '';
+              const imgs = Array.from(a.querySelectorAll('[data-testid="tweetPhoto"] img'))
+                .map(i => i.src).filter(Boolean);
+              const social = a.querySelector('[data-testid="socialContext"]')?.innerText || '';
+              out.push({ id, handle, name, text, dt, av, imgs, social });
+            } catch (e) {}
+          }
+          return JSON.stringify(out);
+        })();
+        """
+        guard let raw = (try? await webView.evaluateJavaScript(js)) as? String,
+              let data = raw.data(using: .utf8),
+              let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else {
+            return []
+        }
+        return arr.compactMap { item in
+            guard let id = item["id"] as? String,
+                  let handle = item["handle"] as? String else { return nil }
+            let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? handle
+            let text = (item["text"] as? String) ?? ""
+            let dtStr = (item["dt"] as? String) ?? ""
+            let date = dtStr.isEmpty ? Date() : BlueskyClient.parseDate(dtStr)
+            let avStr = (item["av"] as? String)?.replacingOccurrences(of: "_normal.", with: "_bigger.")
+            let avURL = avStr.flatMap { $0.isEmpty ? nil : URL(string: $0) }
+            let imgs = ((item["imgs"] as? [String]) ?? []).compactMap(URL.init(string:))
+            let social = (item["social"] as? String) ?? ""
+            let repostedBy = social.lowercased().contains("repost")
+                ? social.replacingOccurrences(of: " reposted", with: "", options: .caseInsensitive)
+                : nil
+            return Post(
+                id: id,
+                network: .x,
+                authorHandle: handle,
+                authorName: name,
+                avatarURL: avURL,
+                text: text,
+                createdAt: date,
+                images: imgs,
+                repostedBy: repostedBy,
+                url: URL(string: "https://x.com/\(handle)/status/\(id)")
+            )
         }
     }
 

@@ -1,7 +1,7 @@
 import Foundation
 
 enum XError: Error, LocalizedError {
-    case badResponse, timeout, notLoggedIn, actionFailed(String)
+    case badResponse, timeout, notLoggedIn, actionFailed(String), detail(String)
 
     var errorDescription: String? {
         switch self {
@@ -9,6 +9,7 @@ enum XError: Error, LocalizedError {
         case .badResponse: return "Unexpected response from Twitter"
         case .timeout: return "Timed out waiting for Twitter. Try again."
         case .notLoggedIn: return "Not signed in to Twitter. Connect it in Settings (profile tab)."
+        case .detail(let msg): return msg
         }
     }
 }
