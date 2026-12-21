@@ -8,7 +8,7 @@ struct Post: Identifiable, Hashable, Codable {
     let network: Network
     let authorHandle: String
     let authorName: String
-    let avatarURL: URL?
+    var avatarURL: URL?
     let text: String
     let createdAt: Date
     var replyCount: Int = 0
