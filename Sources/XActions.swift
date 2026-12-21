@@ -669,7 +669,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
     // MARK: Page script (function body: has `op`, `id`, `text`)
 
-    private static let script = """
+    private static let script = #"""
     const sleep = ms => new Promise(r => setTimeout(r, ms));
     const waitFor = async (fn, ms) => {
       const t = Date.now();
@@ -817,5 +817,5 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
       return 'ok';
     }
     return 'unknown-op';
-    """
+    """#
 }
