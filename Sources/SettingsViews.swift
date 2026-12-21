@@ -67,6 +67,15 @@ struct SettingsView: View {
                         Button("Sign in") { showBskyLogin = true }.buttonStyle(.borderless)
                     }
                 }
+                if store.xConnected {
+                    Button {
+                        UIPasteboard.general.string = XWebSource.lastDebugSummary
+                        store.toast = "Copied Twitter debug info"
+                    } label: {
+                        Label("Copy Twitter debug info", systemImage: "doc.on.clipboard")
+                            .font(.footnote)
+                    }
+                }
             }
             Section("Feeds") {
                 NavigationLink {

@@ -214,6 +214,8 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         }
     }
 
+    static var lastDebugSummary: String = "No Twitter timeline response captured yet. Pull to refresh Twitter first."
+
     func reset() {
         currentOp = nil
     }
@@ -231,13 +233,16 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         if op == wanted {
             guard pending != nil, let data = body.data(using: .utf8), !data.isEmpty else { return }
             let token = pendingToken
+            let opsSnapshot = seenOps.joined(separator: ", ")
             Task.detached(priority: .userInitiated) { [weak self] in
                 do {
                     let posts = try XTimelineParser.parse(data)
+                    let diag = XTimelineParser.diagnose(data)
                     await MainActor.run {
+                        XWebSource.lastDebugSummary = "op=\(opName) status=\(status) bytes=\(data.count) parsed=\(posts.count)\nops=[\(opsSnapshot)]\n\(diag)"
                         guard let self, self.pendingToken == token, let cont = self.pending else { return }
                         guard !posts.isEmpty else {
-                            self.lastEmptyNote = "\(opName) \(status) parsed 0 (\(data.count)B, \(XTimelineParser.diagnose(data)))"
+                            self.lastEmptyNote = "\(opName) \(status) parsed 0 (\(data.count)B, \(diag))"
                             return
                         }
                         self.pending = nil
@@ -245,7 +250,9 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                         cont.resume(returning: posts)
                     }
                 } catch {
+                    let diag = XTimelineParser.diagnose(data)
                     await MainActor.run {
+                        XWebSource.lastDebugSummary = "op=\(opName) status=\(status) bytes=\(data.count) err=\(error.localizedDescription)\nops=[\(opsSnapshot)]\n\(diag)"
                         guard let self, self.pendingToken == token, let cont = self.pending else { return }
                         self.pending = nil
                         self.currentOp = nil

@@ -126,10 +126,15 @@ enum XTimelineParser {
             return nil
         }
         if let sample = firstTweetResult(in: root) {
-            let rKeys = sample.keys.sorted().prefix(12).joined(separator: ",")
-            let leg = sample["legacy"] as? [String: Any]
-            let lKeys = leg.map { $0.keys.sorted().prefix(10).joined(separator: ",") } ?? "nil"
-            return "r=[\(rKeys)] leg=[\(lKeys)]"
+            let rKeys = sample.keys.sorted().joined(separator: ",")
+            var subLines: [String] = ["r=[\(rKeys)]"]
+            for k in sample.keys.sorted() {
+                if let sub = sample[k] as? [String: Any], !sub.isEmpty {
+                    let sk = sub.keys.sorted().prefix(16).joined(separator: ",")
+                    subLines.append("r.\(k)=[\(sk)]")
+                }
+            }
+            return subLines.prefix(8).joined(separator: "\n")
         }
         let topKeys = root.keys.sorted().prefix(4).joined(separator: ",")
         let ins = (dig(root, ["data", "home", "home_timeline_urt", "instructions"]) as? [[String: Any]])
