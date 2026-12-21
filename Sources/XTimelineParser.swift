@@ -201,6 +201,9 @@ enum XTimelineParser {
                 }
             }
         }
+        if parents.isEmpty && replies.isEmpty {
+            collectTweetsRecursively(in: root, into: &replies, seen: &seen)
+        }
         return (parents, replies)
     }
 
@@ -230,7 +233,8 @@ enum XTimelineParser {
     /// Parses a SearchTimeline GraphQL response into matching posts and people (skipping promoted entries).
     static func parseSearch(_ data: Data) -> (posts: [Post], users: [UserProfile]) {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return ([], []) }
-        let instructions = (dig(root, ["data", "search_by_raw_query", "search_timeline", "timeline", "instructions"]) as? [[String: Any]]) ?? []
+        let instructions = (dig(root, ["data", "search_by_raw_query", "search_timeline", "timeline", "instructions"]) as? [[String: Any]])
+            ?? findInstructions(in: root)
         var posts: [Post] = []
         var users: [UserProfile] = []
         var seenPosts = Set<String>()
@@ -272,6 +276,9 @@ enum XTimelineParser {
                     }
                 }
             }
+        }
+        if posts.isEmpty {
+            collectTweetsRecursively(in: root, into: &posts, seen: &seenPosts)
         }
         return (posts, users)
     }
@@ -316,6 +323,9 @@ enum XTimelineParser {
                 }
             }
         }
+        if posts.isEmpty {
+            collectTweetsRecursively(in: root, into: &posts, seen: &seen)
+        }
         return posts
     }
 
@@ -329,11 +339,95 @@ enum XTimelineParser {
         return []
     }
 
-    /// Parses a UserByScreenName GraphQL response into a `UserProfile`.
+    /// Parses a UserByScreenName (or any Relay profile) GraphQL response into a `UserProfile`.
     static func parseUserByScreenName(_ data: Data) -> UserProfile? {
-        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let res = dig(root, ["data", "user", "result"]) as? [String: Any] else { return nil }
-        return user(from: res)
+        parseUserProfile(data, matchingHandle: nil)
+    }
+
+    static func parseUserProfile(_ data: Data, matchingHandle: String?) -> UserProfile? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        let target = matchingHandle?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "@", with: "").lowercased()
+        if let res = (dig(root, ["data", "user", "result"]) as? [String: Any])
+            ?? (dig(root, ["data", "user_result_by_screen_name", "result"]) as? [String: Any])
+            ?? (dig(root, ["data", "user_by_screen_name", "result"]) as? [String: Any]),
+           let u = user(from: res) {
+            if target == nil || target!.isEmpty || u.handle.lowercased() == target {
+                return u
+            }
+        }
+        guard let target, !target.isEmpty else { return nil }
+        var best: UserProfile?
+        var bestScore = -1
+        func score(_ u: UserProfile) -> Int {
+            var s = 0
+            if u.avatarURL != nil { s += 2 }
+            if u.bannerURL != nil { s += 2 }
+            if !u.bio.isEmpty { s += 2 }
+            if u.followersCount != nil { s += 3 }
+            if u.followingCount != nil { s += 1 }
+            if u.postsCount != nil { s += 1 }
+            return s
+        }
+        func scan(_ obj: Any, depth: Int) {
+            guard depth < 14 else { return }
+            if let arr = obj as? [Any] {
+                for item in arr { scan(item, depth: depth + 1) }
+                return
+            }
+            guard let dict = obj as? [String: Any] else { return }
+            if let u = user(from: dict), u.handle.lowercased() == target {
+                let sc = score(u)
+                if sc > bestScore {
+                    bestScore = sc
+                    best = u
+                }
+            }
+            for (_, v) in dict {
+                scan(v, depth: depth + 1)
+            }
+        }
+        if let d = root["data"] { scan(d, depth: 0) }
+        return best
+    }
+
+    private static func findURLString(in obj: Any, containing needle: String, excluding: String? = nil, depth: Int = 0) -> String? {
+        guard depth < 6 else { return nil }
+        if let s = obj as? String {
+            if s.hasPrefix("http"), s.contains(needle),
+               excluding.map({ !s.contains($0) }) ?? true {
+                return s
+            }
+            return nil
+        }
+        if let dict = obj as? [String: Any] {
+            for (_, v) in dict {
+                if let found = findURLString(in: v, containing: needle, excluding: excluding, depth: depth + 1) {
+                    return found
+                }
+            }
+        } else if let arr = obj as? [Any] {
+            for item in arr {
+                if let found = findURLString(in: item, containing: needle, excluding: excluding, depth: depth + 1) {
+                    return found
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func extractAvatarURL(from rawUser: [String: Any], size: String) -> String? {
+        let u = (rawUser["user"] as? [String: Any]) ?? rawUser
+        let legacy = u["legacy"] as? [String: Any] ?? [:]
+        let raw = (dig(u, ["avatar", "image_url"]) as? String)
+            ?? (dig(u, ["avatar", "url"]) as? String)
+            ?? (legacy["profile_image_url_https"] as? String)
+            ?? (u["profile_image_url_https"] as? String)
+            ?? (dig(u, ["core", "profile_image_url_https"]) as? String)
+            ?? (dig(u, ["profile_image", "image_url"]) as? String)
+            ?? (dig(u, ["profile_image", "url"]) as? String)
+            ?? findURLString(in: u, containing: "profile_images/", excluding: "profile_banners/")
+        return raw?.replacingOccurrences(of: "_normal.", with: "_\(size).")
     }
 
     private static func intVal(_ v: Any?) -> Int? {
@@ -346,27 +440,43 @@ enum XTimelineParser {
     static func user(from raw: [String: Any]) -> UserProfile? {
         let u = (raw["user"] as? [String: Any]) ?? raw
         let legacy = u["legacy"] as? [String: Any] ?? [:]
-        let counts = u["relationship_counts"] as? [String: Any] ?? [:]
-        let handle = (dig(u, ["core", "screen_name"]) as? String) ?? (legacy["screen_name"] as? String) ?? ""
+        let counts = (u["relationship_counts"] as? [String: Any])
+            ?? (u["counts"] as? [String: Any])
+            ?? (u["profile_counts"] as? [String: Any]) ?? [:]
+        let handle = (dig(u, ["core", "screen_name"]) as? String)
+            ?? (legacy["screen_name"] as? String)
+            ?? (u["screen_name"] as? String) ?? ""
         guard !handle.isEmpty else { return nil }
-        let name = (dig(u, ["core", "name"]) as? String) ?? (legacy["name"] as? String) ?? handle
-        let rawAvatar = (dig(u, ["avatar", "image_url"]) as? String) ?? (legacy["profile_image_url_https"] as? String)
-        let avatar = rawAvatar?.replacingOccurrences(of: "_normal.", with: "_400x400.")
-        let rawBio = (dig(u, ["profile_bio", "description"]) as? String) ?? (legacy["description"] as? String) ?? ""
+        let name = (dig(u, ["core", "name"]) as? String)
+            ?? (legacy["name"] as? String)
+            ?? (u["name"] as? String) ?? handle
+        let avatar = extractAvatarURL(from: u, size: "400x400")
+        let rawBio = (dig(u, ["profile_bio", "description"]) as? String)
+            ?? (legacy["description"] as? String)
+            ?? (dig(u, ["details", "description"]) as? String)
+            ?? (u["description"] as? String) ?? ""
         let bio = decodeEntities(rawBio)
         let id = (u["rest_id"] as? String) ?? handle.lowercased()
-        let banner = ((legacy["profile_banner_url"] as? String) ?? (dig(u, ["banner", "image_url"]) as? String))
-            .flatMap(URL.init(string:))
+        let bannerStr = (legacy["profile_banner_url"] as? String)
+            ?? (dig(u, ["banner", "image_url"]) as? String)
+            ?? (dig(u, ["profile_banner", "url"]) as? String)
+            ?? (u["profile_banner_url"] as? String)
+            ?? findURLString(in: u, containing: "profile_banners/")
+        let banner = bannerStr.flatMap(URL.init(string:))
         let followers = intVal(legacy["followers_count"])
             ?? intVal(legacy["normal_followers_count"])
             ?? intVal(counts["followers"])
+            ?? intVal(counts["followers_count"])
             ?? intVal(u["followers_count"])
         let following = intVal(legacy["friends_count"])
             ?? intVal(legacy["following_count"])
             ?? intVal(counts["following"])
+            ?? intVal(counts["friends_count"])
             ?? intVal(u["friends_count"])
         let posts = intVal(legacy["statuses_count"])
             ?? intVal(legacy["tweet_count"])
+            ?? intVal(counts["statuses_count"])
+            ?? intVal(counts["tweets"])
             ?? intVal(u["statuses_count"])
         return UserProfile(
             id: "x:\(id)",
@@ -402,12 +512,17 @@ enum XTimelineParser {
         guard let id = (r["rest_id"] as? String) ?? (legacy["id_str"] as? String) ?? (r["id_str"] as? String),
               !id.isEmpty else { return nil }
 
-        let user = dig(r, ["core", "user_results", "result"]) as? [String: Any] ?? [:]
+        let rawUser = (dig(r, ["core", "user_results", "result"]) as? [String: Any])
+            ?? (dig(r, ["user_results", "result"]) as? [String: Any]) ?? [:]
+        let user = (rawUser["user"] as? [String: Any]) ?? rawUser
         let ulegacy = user["legacy"] as? [String: Any] ?? [:]
-        let handle = (dig(user, ["core", "screen_name"]) as? String) ?? (ulegacy["screen_name"] as? String) ?? "unknown"
-        let name = (dig(user, ["core", "name"]) as? String) ?? (ulegacy["name"] as? String) ?? handle
-        let rawAvatar = (dig(user, ["avatar", "image_url"]) as? String) ?? (ulegacy["profile_image_url_https"] as? String)
-        let avatar = rawAvatar?.replacingOccurrences(of: "_normal.", with: "_bigger.")
+        let handle = (dig(user, ["core", "screen_name"]) as? String)
+            ?? (ulegacy["screen_name"] as? String)
+            ?? (user["screen_name"] as? String) ?? "unknown"
+        let name = (dig(user, ["core", "name"]) as? String)
+            ?? (ulegacy["name"] as? String)
+            ?? (user["name"] as? String) ?? handle
+        let avatar = extractAvatarURL(from: user, size: "bigger")
 
         // Text: long-form note if present, then Relay details.full_text or legacy.full_text.
         let note = dig(r, ["note_tweet", "note_tweet_results", "result"]) as? [String: Any]

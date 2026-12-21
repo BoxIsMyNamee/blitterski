@@ -42,7 +42,7 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     (function(){
       const post = (url, body, status) => window.webkit.messageHandlers.xcapture.postMessage({url: url, body: body, status: status || 0});
       const isGql = u => /\\/graphql\\/[^/]+\\//.test(u || '');
-      const wanted = u => /\\/graphql\\/[^/]+\\/(HomeLatestTimeline|HomeTimeline)/i.test(u || '');
+      const wanted = u => /\\/graphql\\/[^/]+\\/(HomeLatest|HomeTimeline|FollowingTimeline)/i.test(u || '');
       const of = window.fetch;
       window.fetch = async function(...args) {
         const res = await of.apply(this, args);
@@ -140,7 +140,9 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         await XSession.ensureCookies()
         wanted = op
         let host = webView.url?.host?.lowercased() ?? ""
-        let initialReload = !loadMore || currentOp != op || !host.hasSuffix("x.com")
+        let curPath = webView.url?.path.lowercased() ?? ""
+        let alreadyOnHome = host.hasSuffix("x.com") && (curPath == "/home" || curPath == "/")
+        let initialReload = !loadMore || currentOp != op || !alreadyOnHome
         let token = UUID()
 
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[Post], Error>) in
@@ -150,7 +152,13 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             seenOps = []
             lastEmptyNote = nil
             if initialReload {
-                webView.load(URLRequest(url: URL(string: "https://x.com/home")!))
+                if alreadyOnHome && !loadMore && currentOp != nil && currentOp != op {
+                    // Already on x.com/home on the other tab: click the target tab first for an instant switch.
+                    triedTab = true
+                    clickTab(op)
+                } else {
+                    webView.load(URLRequest(url: URL(string: "https://x.com/home")!))
+                }
             } else {
                 webView.evaluateJavaScript("window.scrollTo(0, document.body.scrollHeight);", completionHandler: nil)
             }
@@ -169,7 +177,11 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                         return
                     }
                     if isReloading {
-                        if !self.triedTab || i == 2 {
+                        if i == 1 && self.triedTab && self.seenOps.isEmpty {
+                            // Tab click alone didn't trigger a fresh network fetch; reload x.com/home cleanly.
+                            self.triedTab = false
+                            self.webView.load(URLRequest(url: URL(string: "https://x.com/home")!))
+                        } else if !self.triedTab || i == 2 {
                             self.triedTab = true
                             self.clickTab(self.wanted)
                         }
@@ -190,9 +202,9 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                         self.webView.load(URLRequest(url: URL(string: "https://x.com/home")!))
                     }
 
-                    // DOM fallback at ~7s and ~14s if GraphQL didn't produce tweets.
+                    // DOM fallback at ~7s and ~14s if GraphQL didn't produce tweets — ONLY if the active tab matches `wanted`.
                     if i == 2 || i == 4 {
-                        let domPosts = await self.scrapeTimelineFromDOM()
+                        let domPosts = await self.scrapeTimelineFromDOM(expectedTabLabel: self.wanted.tabLabel)
                         guard self.pendingToken == token, let p = self.pending else { return }
                         if !domPosts.isEmpty {
                             self.pending = nil
@@ -228,7 +240,16 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         let tag = "\(opName):\(status)"
         if seenOps.count < 8 && !seenOps.contains(tag) { seenOps.append(tag) }
 
-        guard let op = XOp(rawValue: opName) else { return }
+        let lowerOp = opName.lowercased()
+        let op: XOp?
+        if lowerOp.contains("homelatest") || lowerOp.contains("followingtimeline") {
+            op = .following
+        } else if lowerOp.contains("hometimeline") {
+            op = .forYou
+        } else {
+            op = nil
+        }
+        guard let op else { return }
 
         if op == wanted {
             guard pending != nil, let data = body.data(using: .utf8), !data.isEmpty else { return }
@@ -267,10 +288,30 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         }
     }
 
-    /// Fallback: if GraphQL interception missed or changed schema, scrape rendered tweets from the DOM.
-    private func scrapeTimelineFromDOM() async -> [Post] {
+    /// Fallback: if GraphQL interception missed or changed schema, scrape rendered tweets from the DOM,
+    /// verifying that the active tab matches `expectedTabLabel` so For You never scrapes Following (or vice versa).
+    private func scrapeTimelineFromDOM(expectedTabLabel: String) async -> [Post] {
         let js = """
-        (function(){
+        (function(expectedLabel){
+          const selected = document.querySelector('[role="tab"][aria-selected="true"], [role="tablist"] [aria-selected="true"]');
+          if (selected) {
+            const selText = (selected.innerText || '').trim().toLowerCase();
+            if (selText && !selText.includes(expectedLabel)) {
+              return '[]';
+            }
+          }
+          const findAvatar = (a) => {
+            const img = a.querySelector('[data-testid="Tweet-User-Avatar"] img')
+              || a.querySelector('img[src*="profile_images"]')
+              || a.querySelector('img[src*="abs.twimg.com"]');
+            if (img && img.src) return img.src;
+            const bgEl = a.querySelector('[style*="profile_images"]');
+            if (bgEl) {
+              const bm = (bgEl.style.backgroundImage || '').match(/url\\(["']?([^"')]+)["']?\\)/);
+              if (bm) return bm[1];
+            }
+            return '';
+          };
           const out = [];
           const seen = new Set();
           const arts = document.querySelectorAll('article[data-testid="tweet"], article');
@@ -289,13 +330,17 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
               const handle = m[1], id = m[2];
               if (seen.has(id)) continue;
               seen.add(id);
-              const nameEl = a.querySelector('[data-testid="User-Name"] span');
-              const name = (nameEl?.textContent || handle).trim();
+              let name = (a.querySelector('[data-testid="User-Name"] span')?.textContent || '').trim();
+              if (!name || name.startsWith('@')) {
+                const authorLink = a.querySelector('a[href="/' + handle + '"]');
+                const cand = (authorLink?.innerText || '').split('\\n').map(s => s.trim()).find(s => s && !s.startsWith('@'));
+                if (cand) name = cand;
+              }
+              if (!name) name = handle;
               const textEl = a.querySelector('[data-testid="tweetText"]') || a.querySelector('div[lang]');
               const text = (textEl?.innerText || '').trim();
               const dt = a.querySelector('time')?.getAttribute('datetime') || '';
-              const av = a.querySelector('[data-testid="Tweet-User-Avatar"] img')?.src
-                || a.querySelector('img[src*="profile_images"]')?.src || '';
+              const av = findAvatar(a);
               const imgs = Array.from(a.querySelectorAll('[data-testid="tweetPhoto"] img, img[src*="pbs.twimg.com/media"]'))
                 .map(i => i.src).filter(Boolean);
               if (!text && imgs.length === 0) continue;
@@ -304,7 +349,7 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             } catch (e) {}
           }
           return JSON.stringify(out);
-        })();
+        })('\(expectedTabLabel)');
         """
         guard let raw = (try? await webView.evaluateJavaScript(js)) as? String,
               let data = raw.data(using: .utf8),
@@ -344,23 +389,36 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     private func clickTab(_ op: XOp) {
         let js = """
         (function(label){
+          const fire = (el) => {
+            try {
+              el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+              el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+              el.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true }));
+              el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+            } catch (e) {}
+            el.click();
+          };
           const find = () => {
             const tabs = Array.from(document.querySelectorAll('[role="tab"], [role="tablist"] button, [role="tablist"] a'));
             const exact = tabs.find(t => (t.innerText || '').trim().toLowerCase() === label);
             if (exact) return exact;
             const partial = tabs.find(t => (t.innerText || '').toLowerCase().includes(label));
             if (partial) return partial;
-            const btns = Array.from(document.querySelectorAll('button, a')).filter(el => {
+            const btns = Array.from(document.querySelectorAll('button, a, div[role="tab"]')).filter(el => {
               const r = el.getBoundingClientRect();
-              return r.top >= 0 && r.top < 260 && r.width > 20 && r.height > 16;
+              return r.top >= 0 && r.top < 280 && r.width > 20 && r.height > 16;
             });
             return btns.find(b => (b.innerText || '').trim().toLowerCase() === label);
           };
           let n = 0;
           const iv = setInterval(() => {
             const t = find();
-            if (t) { t.click(); clearInterval(iv); }
-            else if (++n > 40) clearInterval(iv);
+            if (t) {
+              if (t.getAttribute('aria-selected') !== 'true') fire(t);
+              clearInterval(iv);
+            } else if (++n > 40) {
+              clearInterval(iv);
+            }
           }, 250);
         })('\(op.tabLabel)');
         """

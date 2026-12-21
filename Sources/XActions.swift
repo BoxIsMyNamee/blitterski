@@ -66,6 +66,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
     private var profileCont: CheckedContinuation<(profile: UserProfile?, posts: [Post])?, Never>?
     private var profileToken = UUID()
+    private var profileTargetHandle: String?
     private var capturedProfile: UserProfile?
     private var onProfileCallback: ((UserProfile) -> Void)?
 
@@ -82,30 +83,45 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
     func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {}
 
+    private func isBackgroundNoiseOp(_ lowerURL: String) -> Bool {
+        lowerURL.contains("notification")
+            || lowerURL.contains("badge")
+            || lowerURL.contains("grok")
+            || lowerURL.contains("paywall")
+            || lowerURL.contains("preference")
+            || lowerURL.contains("earlyactiveuser")
+            || lowerURL.contains("viewer")
+    }
+
     private func handleCapture(url: String, body: String) {
+        guard body.count > 120 else { return }
         let lower = url.lowercased()
-        if lower.contains("/tweetdetail") || lower.contains("/postdetail") || lower.contains("conversation") {
+        if isBackgroundNoiseOp(lower) { return }
+
+        if detailCont != nil {
             handleDetail(url: url, body: body)
-        } else if lower.contains("/search") {
+        }
+        if searchCont != nil {
             handleSearch(body: body)
-        } else if lower.contains("/userbyscreenname") || lower.contains("/userbyrestid") {
-            if let u = XTimelineParser.parseUserByScreenName(Data(body.utf8)) {
-                capturedProfile = u
-                onProfileCallback?(u)
-            }
-        } else if lower.contains("/usertweets") {
-            handleUserTweets(body: body)
+        }
+        if profileCont != nil {
+            handleProfileCapture(url: url, body: body)
         }
     }
 
     private func handleDetail(url: String, body: String) {
         guard let targetID = detailTargetID, detailCont != nil else { return }
         if url.contains("focalTweetId") && !url.contains(targetID) { return }
-        guard body.contains("threaded_conversation") || body.contains("instructions") else { return }
+        guard body.contains("threaded_conversation") || body.contains("instructions") || body.contains("tweet_results") else { return }
         let token = detailToken
         let data = Data(body.utf8)
+        let lower = url.lowercased()
+        let looksLikeDetailOp = lower.contains("detail") || lower.contains("conversation") || body.contains("threaded_conversation")
+        let mentionsFocal = body.contains(targetID)
         Task.detached(priority: .userInitiated) { [weak self] in
             let parsed = XTimelineParser.parseThread(data, focalID: targetID)
+            let hasItems = !parsed.parents.isEmpty || !parsed.replies.isEmpty
+            guard hasItems || (looksLikeDetailOp && mentionsFocal) else { return }
             await MainActor.run {
                 guard let self, self.detailToken == token else { return }
                 self.finishDetail(parsed)
@@ -121,11 +137,13 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     }
 
     private func handleSearch(body: String) {
-        guard searchCont != nil, (body.contains("search_timeline") || body.contains("instructions")) else { return }
+        guard searchCont != nil,
+              (body.contains("search_timeline") || body.contains("tweet_results") || body.contains("user_results")) else { return }
         let token = searchToken
         let data = Data(body.utf8)
         Task.detached(priority: .userInitiated) { [weak self] in
             let parsed = XTimelineParser.parseSearch(data)
+            guard !parsed.posts.isEmpty || !parsed.users.isEmpty else { return }
             await MainActor.run {
                 guard let self, self.searchToken == token else { return }
                 self.finishSearch(parsed)
@@ -139,16 +157,33 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         cont.resume(returning: result)
     }
 
-    private func handleUserTweets(body: String) {
-        guard profileCont != nil, body.contains("instructions") else { return }
+    private func handleProfileCapture(url: String, body: String) {
+        guard profileCont != nil else { return }
         let token = profileToken
+        let targetHandle = profileTargetHandle
         let data = Data(body.utf8)
+        let hasTweets = body.contains("tweet_results") || body.contains("instructions")
+        let hasUser = body.contains("screen_name") || body.contains("user_result") || body.contains("profile_")
+        guard hasTweets || hasUser else { return }
+
         Task.detached(priority: .userInitiated) { [weak self] in
-            let posts = XTimelineParser.parseUserTweets(data)
-            guard !posts.isEmpty else { return }
+            let parsedProfile = hasUser ? XTimelineParser.parseUserProfile(data, matchingHandle: targetHandle) : nil
+            let parsedPosts = hasTweets ? XTimelineParser.parseUserTweets(data) : []
             await MainActor.run {
-                guard let self, self.profileToken == token else { return }
-                self.finishProfile((self.capturedProfile, posts))
+                guard let self, self.profileToken == token, self.profileCont != nil else { return }
+                if let u = parsedProfile {
+                    let shouldReplace = self.capturedProfile == nil
+                        || (self.capturedProfile?.followersCount == nil && u.followersCount != nil)
+                        || (self.capturedProfile?.avatarURL == nil && u.avatarURL != nil)
+                        || (self.capturedProfile?.bio.isEmpty == true && !u.bio.isEmpty)
+                    if shouldReplace {
+                        self.capturedProfile = u
+                        self.onProfileCallback?(u)
+                    }
+                }
+                if !parsedPosts.isEmpty {
+                    self.finishProfile((self.capturedProfile, parsedPosts))
+                }
             }
         }
     }
@@ -156,6 +191,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private func finishProfile(_ result: (profile: UserProfile?, posts: [Post])?) {
         guard let cont = profileCont else { return }
         profileCont = nil
+        profileTargetHandle = nil
         cont.resume(returning: result)
     }
 
@@ -212,7 +248,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         }
     }
 
-    private func waitForProfile(timeout: Double, allowProfileOnly: Bool, trigger: () -> Void) async -> (profile: UserProfile?, posts: [Post])? {
+    private func waitForProfile(handle: String, timeout: Double, allowProfileOnly: Bool, trigger: () -> Void) async -> (profile: UserProfile?, posts: [Post])? {
         if Task.isCancelled { return nil }
         let token = UUID()
         return await withTaskCancellationHandler {
@@ -222,6 +258,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                     return
                 }
                 self.capturedProfile = nil
+                self.profileTargetHandle = handle
                 self.profileToken = token
                 self.profileCont = cont
                 trigger()
@@ -236,6 +273,11 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                       window.scrollBy(0, 250);
                     })();
                     """, completionHandler: nil)
+                    if self.capturedProfile == nil, let header = await self.scrapeProfileHeaderFromDOM(handle: handle) {
+                        guard self.profileToken == token, self.profileCont != nil else { return }
+                        self.capturedProfile = header
+                        self.onProfileCallback?(header)
+                    }
                     let domEarly = await self.scrapeProfileTweetsFromDOM(fallbackProfile: self.capturedProfile)
                     guard self.profileToken == token, self.profileCont != nil else { return }
                     if !domEarly.isEmpty {
@@ -244,6 +286,11 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                     }
                     try? await Task.sleep(nanoseconds: 2_500_000_000)
                     guard self.profileToken == token, self.profileCont != nil else { return }
+                    if self.capturedProfile == nil, let header = await self.scrapeProfileHeaderFromDOM(handle: handle) {
+                        guard self.profileToken == token, self.profileCont != nil else { return }
+                        self.capturedProfile = header
+                        self.onProfileCallback?(header)
+                    }
                     let domMid = await self.scrapeProfileTweetsFromDOM(fallbackProfile: self.capturedProfile)
                     guard self.profileToken == token, self.profileCont != nil else { return }
                     if !domMid.isEmpty {
@@ -256,6 +303,9 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                     try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                     guard let self, self.profileToken == token, self.profileCont != nil else { return }
                     if allowProfileOnly {
+                        if self.capturedProfile == nil, let header = await self.scrapeProfileHeaderFromDOM(handle: handle) {
+                            self.capturedProfile = header
+                        }
                         let domPosts = await self.scrapeProfileTweetsFromDOM(fallbackProfile: self.capturedProfile)
                         if let prof = self.capturedProfile {
                             self.finishProfile((prof, domPosts))
@@ -277,31 +327,94 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         }
     }
 
+    /// Fallback: extract basic profile header fields from the rendered profile DOM if GraphQL didn't deliver them.
+    private func scrapeProfileHeaderFromDOM(handle: String) async -> UserProfile? {
+        let js = """
+        (function(h){
+          const clean = (h || '').toLowerCase();
+          const avImg = document.querySelector('a[href$="/photo"] img, [data-testid^="UserAvatar"] img, img[src*="profile_images"]');
+          let av = avImg?.src || '';
+          if (!av) {
+            const bgEl = Array.from(document.querySelectorAll('div[style*="profile_images"]'))[0];
+            const m = (bgEl?.style?.backgroundImage || '').match(/url\\(["']?([^"')]+)["']?\\)/);
+            if (m) av = m[1];
+          }
+          const banImg = document.querySelector('a[href$="/header_photo"] img, img[src*="profile_banners"]');
+          let ban = banImg?.src || '';
+          const bioEl = document.querySelector('[data-testid="UserDescription"]');
+          const bio = (bioEl?.innerText || '').trim();
+          const nameEl = document.querySelector('[data-testid="UserName"] span');
+          const name = (nameEl?.textContent || '').trim();
+          if (!av && !bio && !name) return '';
+          return JSON.stringify({ handle: h, name: name || h, av, ban, bio });
+        })(\(Self.jsString(handle)));
+        """
+        guard let raw = (try? await webView.evaluateJavaScript(js)) as? String,
+              !raw.isEmpty,
+              let data = raw.data(using: .utf8),
+              let d = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+        let h = (d["handle"] as? String) ?? handle
+        let name = (d["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? h
+        let av = (d["av"] as? String)?.replacingOccurrences(of: "_normal.", with: "_400x400.")
+        let ban = (d["ban"] as? String)
+        let bio = (d["bio"] as? String) ?? ""
+        return UserProfile(
+            id: "x:\(h.lowercased())",
+            network: .x,
+            handle: h,
+            name: name,
+            avatarURL: av.flatMap { $0.isEmpty ? nil : URL(string: $0) },
+            bio: bio,
+            bannerURL: ban.flatMap { $0.isEmpty ? nil : URL(string: $0) }
+        )
+    }
+
     /// Fallback: if X didn't fire a GraphQL `UserTweets` call (or used a different endpoint name),
-    /// extract the already-rendered `<article data-testid="tweet">` posts from the profile DOM.
+    /// extract the already-rendered `<article>` posts from the profile DOM.
     private func scrapeProfileTweetsFromDOM(fallbackProfile: UserProfile?) async -> [Post] {
         let js = """
         (function(){
           const out = [];
           const seen = new Set();
-          const arts = document.querySelectorAll('article[data-testid="tweet"]');
+          const findAvatar = (a) => {
+            const img = a.querySelector('[data-testid="Tweet-User-Avatar"] img')
+              || a.querySelector('img[src*="profile_images"]')
+              || a.querySelector('img[src*="abs.twimg.com"]');
+            if (img && img.src) return img.src;
+            const bgEl = a.querySelector('[style*="profile_images"]');
+            if (bgEl) {
+              const bm = (bgEl.style.backgroundImage || '').match(/url\\(["']?([^"')]+)["']?\\)/);
+              if (bm) return bm[1];
+            }
+            return '';
+          };
+          const arts = document.querySelectorAll('article[data-testid="tweet"], article');
           for (const a of arts) {
             try {
-              const link = a.querySelector('a[href*="/status/"] time')?.closest('a');
+              const link = a.querySelector('a[href*="/status/"] time')?.closest('a')
+                || a.querySelector('a[href*="/status/"]');
               const href = link?.getAttribute('href') || '';
               const m = href.match(/^\\/([^/]+)\\/status\\/(\\d+)/);
               if (!m) continue;
               const handle = m[1], id = m[2];
               if (seen.has(id)) continue;
               seen.add(id);
-              const nameEl = a.querySelector('[data-testid="User-Name"] span');
-              const name = (nameEl?.textContent || handle).trim();
-              const textEl = a.querySelector('[data-testid="tweetText"]');
+              let name = (a.querySelector('[data-testid="User-Name"] span')?.textContent || '').trim();
+              if (!name || name.startsWith('@')) {
+                const authorLink = a.querySelector('a[href="/' + handle + '"]');
+                const cand = (authorLink?.innerText || '').split('\\n').map(s => s.trim()).find(s => s && !s.startsWith('@'));
+                if (cand) name = cand;
+              }
+              if (!name) name = handle;
+              const textEl = a.querySelector('[data-testid="tweetText"]') || a.querySelector('div[lang]');
               const text = (textEl?.innerText || '').trim();
               const dt = a.querySelector('time')?.getAttribute('datetime') || '';
-              const av = a.querySelector('[data-testid="Tweet-User-Avatar"] img')?.src || '';
-              const imgs = Array.from(a.querySelectorAll('[data-testid="tweetPhoto"] img'))
+              const av = findAvatar(a);
+              const imgs = Array.from(a.querySelectorAll('[data-testid="tweetPhoto"] img, img[src*="pbs.twimg.com/media"]'))
                 .map(i => i.src).filter(Boolean);
+              if (!text && imgs.length === 0) continue;
               const social = a.querySelector('[data-testid="socialContext"]')?.innerText || '';
               out.push({ id, handle, name, text, dt, av, imgs, social });
             } catch (e) {}
@@ -344,7 +457,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private static let detailHook = """
     (function(){
       const post = (url, body) => window.webkit.messageHandlers.xdetail.postMessage({url: url, body: body});
-      const wanted = u => /\\/graphql\\/[^/]+\\/(TweetDetail|PostDetail|Conversation|Search|User|Profile)/i.test(u || '');
+      const wanted = u => typeof u === 'string' && u.indexOf('/graphql') !== -1;
       const of = window.fetch;
       window.fetch = async function(...args) {
         const res = await of.apply(this, args);
@@ -400,8 +513,8 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             try Task.checkCancellation()
         }
 
-        // Fallback / cold load: load the URL directly and return the instant TweetDetail arrives.
-        let loadResult = await waitForDetail(focalID: id, timeout: 12.0) {
+        // Fallback / cold load: load the URL directly and return the instant GraphQL replies arrive.
+        let loadResult = await waitForDetail(focalID: id, timeout: 6.5) {
             self.freshLoad(statusURL)
         }
         try Task.checkCancellation()
@@ -409,7 +522,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         if (webView.url?.path.lowercased() ?? "").contains("/login") {
             throw XError.notLoggedIn
         }
-        // DOM fallback: if X's new Relay page rendered replies without matching our GraphQL op name, scrape them.
+        // DOM fallback: if X's new Relay page rendered replies without matching our GraphQL parser, scrape them.
         let dom = await scrapeThreadFromDOM(focalID: id)
         if !dom.parents.isEmpty || !dom.replies.isEmpty {
             return dom
@@ -423,6 +536,18 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
           const parents = [], replies = [];
           const seen = new Set([focalID]);
           let sawFocal = false;
+          const findAvatar = (a) => {
+            const img = a.querySelector('[data-testid="Tweet-User-Avatar"] img')
+              || a.querySelector('img[src*="profile_images"]')
+              || a.querySelector('img[src*="abs.twimg.com"]');
+            if (img && img.src) return img.src;
+            const bgEl = a.querySelector('[style*="profile_images"]');
+            if (bgEl) {
+              const bm = (bgEl.style.backgroundImage || '').match(/url\\(["']?([^"')]+)["']?\\)/);
+              if (bm) return bm[1];
+            }
+            return '';
+          };
           const arts = document.querySelectorAll('article[data-testid="tweet"], article');
           for (const a of arts) {
             try {
@@ -435,13 +560,17 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
               if (id === focalID) { sawFocal = true; continue; }
               if (seen.has(id)) continue;
               seen.add(id);
-              const nameEl = a.querySelector('[data-testid="User-Name"] span');
-              const name = (nameEl?.textContent || handle).trim();
+              let name = (a.querySelector('[data-testid="User-Name"] span')?.textContent || '').trim();
+              if (!name || name.startsWith('@')) {
+                const authorLink = a.querySelector('a[href="/' + handle + '"]');
+                const cand = (authorLink?.innerText || '').split('\\n').map(s => s.trim()).find(s => s && !s.startsWith('@'));
+                if (cand) name = cand;
+              }
+              if (!name) name = handle;
               const textEl = a.querySelector('[data-testid="tweetText"]') || a.querySelector('div[lang]');
               const text = (textEl?.innerText || '').trim();
               const dt = a.querySelector('time')?.getAttribute('datetime') || '';
-              const av = a.querySelector('[data-testid="Tweet-User-Avatar"] img')?.src
-                || a.querySelector('img[src*="profile_images"]')?.src || '';
+              const av = findAvatar(a);
               const imgs = Array.from(a.querySelectorAll('[data-testid="tweetPhoto"] img, img[src*="pbs.twimg.com/media"]'))
                 .map(i => i.src).filter(Boolean);
               if (!text && imgs.length === 0) continue;
@@ -550,7 +679,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         let spaPath = url.path
 
         if isOnX && (webView.url?.path.lowercased() ?? "") != spaPath.lowercased() {
-            let spaResult = await waitForProfile(timeout: 3.5, allowProfileOnly: false) {
+            let spaResult = await waitForProfile(handle: clean, timeout: 3.5, allowProfileOnly: false) {
                 self.webView.evaluateJavaScript(
                     "history.pushState(null, '', \(Self.jsString(spaPath))); window.dispatchEvent(new PopStateEvent('popstate'));",
                     completionHandler: nil
@@ -560,7 +689,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             try Task.checkCancellation()
         }
 
-        let loadResult = await waitForProfile(timeout: 10.0, allowProfileOnly: true) {
+        let loadResult = await waitForProfile(handle: clean, timeout: 10.0, allowProfileOnly: true) {
             self.freshLoad(url)
         }
         try Task.checkCancellation()
