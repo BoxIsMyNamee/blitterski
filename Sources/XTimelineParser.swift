@@ -97,7 +97,8 @@ enum XTimelineParser {
             return
         }
         for (k, v) in dict {
-            if k == "quoted_status_result" || k == "retweeted_status_result" { continue }
+            if k == "quoted_status_result" || k == "quoted_status_results"
+                || k == "retweeted_status_result" || k == "retweeted_status_results" { continue }
             collectTweetsRecursively(in: v, into: &posts, seen: &seen)
         }
     }
@@ -384,15 +385,19 @@ enum XTimelineParser {
     static func post(from raw: [String: Any]) -> Post? {
         var r = (raw["tweet"] as? [String: Any]) ?? raw
         var repostedBy: String?
-        // Retweets: show the original, remember who reposted.
-        if let rt = dig(r, ["legacy", "retweeted_status_result", "result"]) as? [String: Any] {
-            repostedBy = displayName(of: r)
-            r = (rt["tweet"] as? [String: Any]) ?? rt
-        } else if let rt = dig(r, ["retweeted_status_result", "result"]) as? [String: Any] {
+        // Retweets: show the original, remember who reposted (supports both legacy singular & Relay plural).
+        if let rt = (dig(r, ["legacy", "retweeted_status_result", "result"]) as? [String: Any])
+            ?? (dig(r, ["legacy", "retweeted_status_results", "result"]) as? [String: Any])
+            ?? (dig(r, ["retweeted_status_result", "result"]) as? [String: Any])
+            ?? (dig(r, ["retweeted_status_results", "result"]) as? [String: Any]) {
             repostedBy = displayName(of: r)
             r = (rt["tweet"] as? [String: Any]) ?? rt
         }
         let legacy = (r["legacy"] as? [String: Any]) ?? [:]
+        let details = (r["details"] as? [String: Any]) ?? [:]
+        let counts = (r["counts"] as? [String: Any]) ?? [:]
+        let perspective = (r["perspective"] as? [String: Any]) ?? [:]
+
         guard let id = (r["rest_id"] as? String) ?? (legacy["id_str"] as? String) ?? (r["id_str"] as? String),
               !id.isEmpty else { return nil }
 
@@ -403,22 +408,26 @@ enum XTimelineParser {
         let rawAvatar = (dig(user, ["avatar", "image_url"]) as? String) ?? (ulegacy["profile_image_url_https"] as? String)
         let avatar = rawAvatar?.replacingOccurrences(of: "_normal.", with: "_bigger.")
 
-        // Text: long-form note if present, then legacy.full_text or modern top-level text fields.
+        // Text: long-form note if present, then Relay details.full_text or legacy.full_text.
         let note = dig(r, ["note_tweet", "note_tweet_results", "result"]) as? [String: Any]
         var text = (note?["text"] as? String)
+            ?? (details["full_text"] as? String)
             ?? (legacy["full_text"] as? String)
             ?? (legacy["text"] as? String)
             ?? (r["full_text"] as? String)
             ?? (r["text"] as? String)
             ?? (dig(r, ["article", "article_results", "result", "title"]) as? String)
             ?? ""
-        var urlEntities = (dig(legacy, ["entities", "urls"]) as? [[String: Any]])
+        var urlEntities = (r["url_entities"] as? [[String: Any]])
+            ?? (dig(legacy, ["entities", "urls"]) as? [[String: Any]])
             ?? (dig(r, ["entities", "urls"]) as? [[String: Any]]) ?? []
         if let n = note, let more = dig(n, ["entity_set", "urls"]) as? [[String: Any]] { urlEntities += more }
+
         // Quoted tweet, shown as a card instead of a trailing link.
         var quote: QuotedPost?
         var quoteID: String?
-        if var q = dig(r, ["quoted_status_result", "result"]) as? [String: Any] {
+        if var q = (dig(r, ["quoted_status_result", "result"]) as? [String: Any])
+            ?? (dig(r, ["quoted_status_results", "result"]) as? [String: Any]) {
             if let inner = q["tweet"] as? [String: Any] { q = inner }
             if let qp = post(from: q) {
                 quote = QuotedPost(name: qp.authorName, handle: qp.authorHandle, avatar: qp.avatarURL, text: qp.text,
@@ -429,7 +438,9 @@ enum XTimelineParser {
             }
         }
         for u in urlEntities {
-            if let short = u["url"] as? String, let full = u["expanded_url"] as? String {
+            let short = (u["url"] as? String) ?? (u["short_url"] as? String)
+            let full = (u["expanded_url"] as? String) ?? (u["expandedUrl"] as? String)
+            if let short, let full {
                 if let qid = quoteID, full.contains("/status/\(qid)") {
                     text = text.replacingOccurrences(of: short, with: "")
                 } else {
@@ -438,55 +449,98 @@ enum XTimelineParser {
             }
         }
 
-        let media = (dig(legacy, ["extended_entities", "media"]) as? [[String: Any]])
-            ?? (dig(legacy, ["entities", "media"]) as? [[String: Any]])
-            ?? (dig(r, ["extended_entities", "media"]) as? [[String: Any]])
-            ?? (dig(r, ["entities", "media"]) as? [[String: Any]]) ?? []
+        // Media: supports Relay media_entities2 (array or wrapped) and classic extended_entities/entities.media.
+        var media: [[String: Any]] = []
+        if let m2 = r["media_entities2"] as? [[String: Any]], !m2.isEmpty {
+            media = m2
+        } else if let m2Dict = r["media_entities2"] as? [String: Any],
+                  let items = (m2Dict["media"] as? [[String: Any]]) ?? (m2Dict["items"] as? [[String: Any]]) {
+            media = items
+        } else {
+            media = (dig(legacy, ["extended_entities", "media"]) as? [[String: Any]])
+                ?? (dig(legacy, ["entities", "media"]) as? [[String: Any]])
+                ?? (dig(r, ["extended_entities", "media"]) as? [[String: Any]])
+                ?? (dig(r, ["entities", "media"]) as? [[String: Any]]) ?? []
+        }
+
         var images: [URL] = []
         var videos: [PostVideo] = []
         var imageRatio: CGFloat?
         for m in media {
             if let short = m["url"] as? String { text = text.replacingOccurrences(of: short, with: "") }
-            let type = m["type"] as? String
-            if type == "video" || type == "animated_gif" {
-                let variants = (dig(m, ["video_info", "variants"]) as? [[String: Any]]) ?? []
+            let info = (m["media_info"] as? [String: Any]) ?? m
+            let rawType = (m["type"] as? String) ?? (info["__typename"] as? String) ?? ""
+            let lowerType = rawType.lowercased()
+            let isVideoType = lowerType == "video" || lowerType == "animated_gif"
+                || lowerType.contains("video") || lowerType.contains("gif")
+            if isVideoType {
+                let variants = (dig(m, ["video_info", "variants"]) as? [[String: Any]])
+                    ?? (dig(info, ["video_info", "variants"]) as? [[String: Any]])
+                    ?? (info["variants"] as? [[String: Any]]) ?? []
                 let mp4Variants = variants.filter { ($0["content_type"] as? String) == "video/mp4" }
                 let bestMP4 = mp4Variants
-                    .max { ($0["bitrate"] as? Int ?? 0) < ($1["bitrate"] as? Int ?? 0) }
+                    .max { (intVal($0["bitrate"]) ?? 0) < (intVal($1["bitrate"]) ?? 0) }
                 let mp4URL = (bestMP4?["url"] as? String).flatMap(URL.init(string:))
                 let hlsURL = (variants.first { ($0["content_type"] as? String) == "application/x-mpegURL" }?["url"] as? String)
                     .flatMap(URL.init(string:))
-                let isGif = type == "animated_gif"
+                let isGif = lowerType.contains("gif")
                 // Prefer adaptive HLS for videos (fast startup on cellular/Wi-Fi); keep MP4 for saving & fallback.
                 let playURL = isGif ? (mp4URL ?? hlsURL) : (hlsURL ?? mp4URL)
                 if let u = playURL {
                     var ratio: CGFloat? = nil
-                    if let ar = dig(m, ["video_info", "aspect_ratio"]) as? [NSNumber], ar.count == 2, ar[1].doubleValue > 0 {
+                    let ar = (dig(m, ["video_info", "aspect_ratio"]) as? [NSNumber])
+                        ?? (dig(info, ["video_info", "aspect_ratio"]) as? [NSNumber])
+                        ?? (info["aspect_ratio"] as? [NSNumber])
+                    if let ar, ar.count == 2, ar[1].doubleValue > 0 {
                         ratio = CGFloat(ar[0].doubleValue / ar[1].doubleValue)
+                    } else if let arDict = info["aspect_ratio"] as? [String: Any],
+                              let num = intVal(arDict["numerator"]), let den = intVal(arDict["denominator"]), den > 0 {
+                        ratio = CGFloat(Double(num) / Double(den))
                     } else if let w = dig(m, ["original_info", "width"]) as? Double,
                               let h = dig(m, ["original_info", "height"]) as? Double, h > 0 {
                         ratio = CGFloat(w / h)
                     }
+                    let posterStr = (m["media_url_https"] as? String)
+                        ?? (info["preview_image_url"] as? String)
+                        ?? (dig(info, ["preview_image", "original_img_url"]) as? String)
+                        ?? (info["original_img_url"] as? String)
                     videos.append(PostVideo(url: u,
-                                            poster: (m["media_url_https"] as? String).flatMap(URL.init(string:)),
+                                            poster: posterStr.flatMap(URL.init(string:)),
                                             gif: isGif,
                                             aspectRatio: ratio,
                                             downloadURL: mp4URL))
                     continue
                 }
             }
-            if let s = m["media_url_https"] as? String, let u = URL(string: s) {
-                if images.isEmpty, let w = dig(m, ["original_info", "width"]) as? Double,
-                   let h = dig(m, ["original_info", "height"]) as? Double, h > 0 { imageRatio = CGFloat(w / h) }
+            let imgStr = (m["media_url_https"] as? String)
+                ?? (info["original_img_url"] as? String)
+                ?? (info["media_url_https"] as? String)
+                ?? (m["original_img_url"] as? String)
+            if let s = imgStr, let u = URL(string: s) {
+                if images.isEmpty {
+                    if let w = (dig(m, ["original_info", "width"]) as? Double) ?? (info["original_img_width"] as? Double),
+                       let h = (dig(m, ["original_info", "height"]) as? Double) ?? (info["original_img_height"] as? Double),
+                       h > 0 {
+                        imageRatio = CGFloat(w / h)
+                    }
+                }
                 images.append(u)
             }
         }
         text = decodeEntities(text).trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let rawDate = (legacy["created_at"] as? String) ?? (r["created_at"] as? String)
-        let date = rawDate.flatMap(parseTwitterDate) ?? Date()
+        // Timestamp: Relay details.created_at_ms (epoch ms) or classic legacy.created_at (RFC2822).
+        let date: Date = {
+            if let ms = doubleVal(details["created_at_ms"]) ?? doubleVal(r["created_at_ms"]), ms > 1_000_000_000 {
+                return Date(timeIntervalSince1970: ms > 10_000_000_000 ? ms / 1000.0 : ms)
+            }
+            let rawDate = (legacy["created_at"] as? String) ?? (r["created_at"] as? String)
+            return rawDate.flatMap(parseTwitterDate) ?? Date()
+        }()
 
-        let replyTo = (legacy["in_reply_to_status_id_str"] as? String) ?? (r["in_reply_to_status_id_str"] as? String)
+        let replyTo = (legacy["in_reply_to_status_id_str"] as? String)
+            ?? (details["in_reply_to_status_id_str"] as? String)
+            ?? (r["in_reply_to_status_id_str"] as? String)
         let isReply = (replyTo?.isEmpty == false)
         let poll = parsePoll(r)
         let cardPreview = (images.isEmpty && videos.isEmpty && poll == nil) ? parseCard(r) : nil
@@ -498,17 +552,25 @@ enum XTimelineParser {
 
         return Post(id: id, network: .x, authorHandle: handle, authorName: name,
                     avatarURL: avatar.flatMap(URL.init(string:)), text: text, createdAt: date,
-                    replyCount: intVal(legacy["reply_count"]) ?? intVal(r["reply_count"]) ?? 0,
-                    repostCount: intVal(legacy["retweet_count"]) ?? intVal(r["retweet_count"]) ?? 0,
-                    likeCount: intVal(legacy["favorite_count"]) ?? intVal(r["favorite_count"]) ?? 0,
+                    replyCount: intVal(counts["reply_count"]) ?? intVal(legacy["reply_count"]) ?? intVal(r["reply_count"]) ?? 0,
+                    repostCount: intVal(counts["retweet_count"]) ?? intVal(legacy["retweet_count"]) ?? intVal(r["retweet_count"]) ?? 0,
+                    likeCount: intVal(counts["favorite_count"]) ?? intVal(legacy["favorite_count"]) ?? intVal(r["favorite_count"]) ?? 0,
                     images: images, videos: videos, quote: quote, imageRatio: imageRatio, repostedBy: repostedBy,
                     url: URL(string: "https://x.com/\(handle)/status/\(id)"),
-                    liked: (legacy["favorited"] as? Bool) ?? (r["favorited"] as? Bool) ?? false,
-                    reposted: (legacy["retweeted"] as? Bool) ?? (r["retweeted"] as? Bool) ?? false,
+                    liked: (perspective["favorited"] as? Bool) ?? (legacy["favorited"] as? Bool) ?? (r["favorited"] as? Bool) ?? false,
+                    reposted: (perspective["retweeted"] as? Bool) ?? (legacy["retweeted"] as? Bool) ?? (r["retweeted"] as? Bool) ?? false,
                     isReply: isReply,
                     linkPreview: cardPreview,
                     replyParentID: isReply ? replyTo : nil,
                     poll: poll)
+    }
+
+    private static func doubleVal(_ v: Any?) -> Double? {
+        if let d = v as? Double { return d }
+        if let i = v as? Int { return Double(i) }
+        if let n = v as? NSNumber { return n.doubleValue }
+        if let s = v as? String { return Double(s) }
+        return nil
     }
 
     private static func parsePoll(_ r: [String: Any]) -> PostPoll? {
