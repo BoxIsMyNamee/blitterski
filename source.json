@@ -7,22 +7,22 @@
       "name": "Blitterski",
       "bundleIdentifier": "com.boxismynamee.twitterclient",
       "developerName": "BoxIsMyNamee",
-      "version": "1.0.89",
-      "versionDate": "2026-12-21T04:56:23Z",
+      "version": "1.0.90",
+      "versionDate": "2026-12-21T05:27:52Z",
       "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
       "localizedDescription": "Personal Twitter & Bluesky timeline client.",
       "iconURL": "https://raw.githubusercontent.com/BoxIsMyNamee/blitterski/main/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
-      "size": 2280185,
+      "size": 2285165,
       "subtitle": "Twitter & Bluesky client",
-      "versionDescription": "Add sanitized Copy Twitter debug info button to inspect new X Relay tweet keys",
+      "versionDescription": "Support X's new Relay GraphQL tweet schema (details, counts, perspective, media_entities2)",
       "versions": [
         {
-          "version": "1.0.89",
-          "buildVersion": "89",
-          "date": "2026-12-21T04:56:23Z",
-          "localizedDescription": "Add sanitized Copy Twitter debug info button to inspect new X Relay tweet keys",
+          "version": "1.0.90",
+          "buildVersion": "90",
+          "date": "2026-12-21T05:27:52Z",
+          "localizedDescription": "Support X's new Relay GraphQL tweet schema (details, counts, perspective, media_entities2)",
           "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
-          "size": 2280185,
+          "size": 2285165,
           "minOSVersion": "16.0"
         }
       ]
