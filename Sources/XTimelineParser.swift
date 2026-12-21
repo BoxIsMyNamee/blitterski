@@ -28,9 +28,9 @@ enum XTimelineParser {
         func collect(_ container: [String: Any], entryId: String?) {
             if isPromoted(container, entryId: entryId) { return }
             guard var r = dig(container, ["itemContent", "tweet_results", "result"]) as? [String: Any],
-                  r["promotedMetadata"] == nil else { return }
+                  !hasPromotedMetadata(r) else { return }
             if let inner = r["tweet"] as? [String: Any] { r = inner } // TweetWithVisibilityResults
-            guard r["promotedMetadata"] == nil, let p = post(from: r), seen.insert(p.id).inserted else { return }
+            guard !hasPromotedMetadata(r), let p = post(from: r), seen.insert(p.id).inserted else { return }
             posts.append(p)
         }
 
@@ -38,23 +38,33 @@ enum XTimelineParser {
             if let entry = ins["entry"] as? [String: Any],
                let content = entry["content"] as? [String: Any] {
                 let eid = entry["entryId"] as? String ?? ""
-                if eid.hasPrefix("tweet-") { collect(content, entryId: eid) }
+                if !eid.lowercased().contains("promoted") {
+                    collect(content, entryId: eid)
+                }
             }
             for e in (ins["entries"] as? [[String: Any]]) ?? [] {
                 let entryId = e["entryId"] as? String ?? ""
+                let lower = entryId.lowercased()
+                if lower.contains("promoted") || lower.hasPrefix("cursor-") || lower.hasPrefix("who-to-follow") {
+                    continue
+                }
                 guard let content = e["content"] as? [String: Any] else { continue }
-                if entryId.hasPrefix("tweet-") {
-                    collect(content, entryId: entryId)
-                } else if entryId.hasPrefix("home-conversation-") {
-                    for it in (content["items"] as? [[String: Any]]) ?? [] {
-                        let itemID = it["entryId"] as? String
-                        if isPromoted(it, entryId: itemID) { continue }
-                        if let item = it["item"] as? [String: Any] {
-                            collect(item, entryId: itemID)
-                        }
+                collect(content, entryId: entryId)
+                for it in (content["items"] as? [[String: Any]]) ?? [] {
+                    let itemID = it["entryId"] as? String
+                    if isPromoted(it, entryId: itemID) { continue }
+                    if let item = it["item"] as? [String: Any] {
+                        collect(item, entryId: itemID)
+                    } else {
+                        collect(it, entryId: itemID)
                     }
                 }
             }
+        }
+
+        // Fallback: if X restructured the timeline envelope, recursively find non-promoted tweet_results.
+        if posts.isEmpty {
+            collectTweetsRecursively(in: root, into: &posts, seen: &seen)
         }
 
         if posts.isEmpty, let errors = root["errors"] as? [[String: Any]], !errors.isEmpty {
@@ -68,6 +78,41 @@ enum XTimelineParser {
         }
 
         return posts
+    }
+
+    private static func collectTweetsRecursively(in obj: Any, into posts: inout [Post], seen: inout Set<String>) {
+        if let arr = obj as? [Any] {
+            for item in arr { collectTweetsRecursively(in: item, into: &posts, seen: &seen) }
+            return
+        }
+        guard let dict = obj as? [String: Any] else { return }
+        if isPromoted(dict, entryId: dict["entryId"] as? String) { return }
+        if let tr = dict["tweet_results"] as? [String: Any],
+           var r = tr["result"] as? [String: Any],
+           !hasPromotedMetadata(r) {
+            if let inner = r["tweet"] as? [String: Any] { r = inner }
+            if !hasPromotedMetadata(r), let p = post(from: r), seen.insert(p.id).inserted {
+                posts.append(p)
+            }
+            return
+        }
+        for (k, v) in dict {
+            if k == "quoted_status_result" || k == "retweeted_status_result" { continue }
+            collectTweetsRecursively(in: v, into: &posts, seen: &seen)
+        }
+    }
+
+    /// Compact summary of a timeline JSON payload for diagnostics when 0 posts parse.
+    static func diagnose(_ data: Data) -> String {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return "non-json(\(data.count)B)"
+        }
+        let topKeys = root.keys.sorted().prefix(4).joined(separator: ",")
+        let ins = (dig(root, ["data", "home", "home_timeline_urt", "instructions"]) as? [[String: Any]])
+            ?? findInstructions(in: root)
+        let firstEntries = ins.first?["entries"] as? [[String: Any]] ?? []
+        let firstID = (firstEntries.first?["entryId"] as? String) ?? "none"
+        return "keys=[\(topKeys)] ins=\(ins.count) entries=\(firstEntries.count) first=\(firstID)"
     }
 
     /// Replies from a TweetDetail response (everything except the focal tweet itself).
@@ -87,9 +132,9 @@ enum XTimelineParser {
         func extract(_ container: [String: Any], entryId: String?) -> Post? {
             if isPromoted(container, entryId: entryId) { return nil }
             guard var r = dig(container, ["itemContent", "tweet_results", "result"]) as? [String: Any] else { return nil }
-            if r["promotedMetadata"] != nil { return nil }
+            if hasPromotedMetadata(r) { return nil }
             if let inner = r["tweet"] as? [String: Any] { r = inner }
-            if r["promotedMetadata"] != nil { return nil }
+            if hasPromotedMetadata(r) { return nil }
             return post(from: r)
         }
 
@@ -128,11 +173,17 @@ enum XTimelineParser {
         return (parents, replies)
     }
 
+    private static func hasPromotedMetadata(_ dict: [String: Any]) -> Bool {
+        guard let val = dict["promotedMetadata"], !(val is NSNull) else { return false }
+        if let d = val as? [String: Any], d.isEmpty { return false }
+        return true
+    }
+
     private static func isPromoted(_ container: [String: Any], entryId: String?) -> Bool {
         if let eid = entryId?.lowercased(), eid.contains("promoted") { return true }
-        if container["promotedMetadata"] != nil { return true }
+        if hasPromotedMetadata(container) { return true }
         if let ic = container["itemContent"] as? [String: Any] {
-            if ic["promotedMetadata"] != nil { return true }
+            if hasPromotedMetadata(ic) { return true }
             if let dt = ic["tweetDisplayType"] as? String, dt.lowercased().contains("promoted") { return true }
             if let it = ic["itemType"] as? String, it.lowercased().contains("promoted") { return true }
         }
@@ -157,9 +208,9 @@ enum XTimelineParser {
         func collectFromContainer(_ container: [String: Any], entryId: String?) {
             if isPromoted(container, entryId: entryId) { return }
             if var r = dig(container, ["itemContent", "tweet_results", "result"]) as? [String: Any],
-               r["promotedMetadata"] == nil {
+               !hasPromotedMetadata(r) {
                 if let inner = r["tweet"] as? [String: Any] { r = inner }
-                if r["promotedMetadata"] == nil, let p = post(from: r), seenPosts.insert(p.id).inserted {
+                if !hasPromotedMetadata(r), let p = post(from: r), seenPosts.insert(p.id).inserted {
                     posts.append(p)
                 }
             }
@@ -208,9 +259,9 @@ enum XTimelineParser {
         func collect(_ container: [String: Any], entryId: String?) {
             if isPromoted(container, entryId: entryId) { return }
             guard var r = dig(container, ["itemContent", "tweet_results", "result"]) as? [String: Any],
-                  r["promotedMetadata"] == nil else { return }
+                  !hasPromotedMetadata(r) else { return }
             if let inner = r["tweet"] as? [String: Any] { r = inner }
-            guard r["promotedMetadata"] == nil, let p = post(from: r), seen.insert(p.id).inserted else { return }
+            guard !hasPromotedMetadata(r), let p = post(from: r), seen.insert(p.id).inserted else { return }
             posts.append(p)
         }
 
@@ -302,7 +353,7 @@ enum XTimelineParser {
     }
 
     static func post(from raw: [String: Any]) -> Post? {
-        var r = raw
+        var r = (raw["tweet"] as? [String: Any]) ?? raw
         var repostedBy: String?
         // Retweets: show the original, remember who reposted.
         if let rt = dig(r, ["legacy", "retweeted_status_result", "result"]) as? [String: Any] {
@@ -310,7 +361,8 @@ enum XTimelineParser {
             r = (rt["tweet"] as? [String: Any]) ?? rt
         }
         guard let legacy = r["legacy"] as? [String: Any],
-              let id = r["rest_id"] as? String else { return nil }
+              let id = (r["rest_id"] as? String) ?? (legacy["id_str"] as? String),
+              !id.isEmpty else { return nil }
 
         let user = dig(r, ["core", "user_results", "result"]) as? [String: Any] ?? [:]
         let ulegacy = user["legacy"] as? [String: Any] ?? [:]

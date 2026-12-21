@@ -237,7 +237,7 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                     await MainActor.run {
                         guard let self, self.pendingToken == token, let cont = self.pending else { return }
                         guard !posts.isEmpty else {
-                            self.lastEmptyNote = "\(opName) \(status) parsed 0 (\(data.count)B)"
+                            self.lastEmptyNote = "\(opName) \(status) parsed 0 (\(data.count)B, \(XTimelineParser.diagnose(data)))"
                             return
                         }
                         self.pending = nil
