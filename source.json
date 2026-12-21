@@ -7,22 +7,22 @@
       "name": "Blitterski",
       "bundleIdentifier": "com.boxismynamee.twitterclient",
       "developerName": "BoxIsMyNamee",
-      "version": "1.0.93",
-      "versionDate": "2026-12-21T06:26:55Z",
+      "version": "1.0.94",
+      "versionDate": "2026-12-21T06:37:01Z",
       "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
       "localizedDescription": "Personal Twitter & Bluesky timeline client.",
       "iconURL": "https://raw.githubusercontent.com/BoxIsMyNamee/blitterski/main/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
-      "size": 2322056,
+      "size": 2321028,
       "subtitle": "Twitter & Bluesky client",
-      "versionDescription": "Fix X Relay replies, profiles, avatars, and For You vs Following tab switching",
+      "versionDescription": "Only parse tweet-* entries in X home timelines to exclude random conversation replies",
       "versions": [
         {
-          "version": "1.0.93",
-          "buildVersion": "93",
-          "date": "2026-12-21T06:26:55Z",
-          "localizedDescription": "Fix X Relay replies, profiles, avatars, and For You vs Following tab switching",
+          "version": "1.0.94",
+          "buildVersion": "94",
+          "date": "2026-12-21T06:37:01Z",
+          "localizedDescription": "Only parse tweet-* entries in X home timelines to exclude random conversation replies",
           "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
-          "size": 2322056,
+          "size": 2321028,
           "minOSVersion": "16.0"
         }
       ]
