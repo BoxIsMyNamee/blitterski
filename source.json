@@ -7,22 +7,22 @@
       "name": "Blitterski",
       "bundleIdentifier": "com.boxismynamee.twitterclient",
       "developerName": "BoxIsMyNamee",
-      "version": "1.0.97",
-      "versionDate": "2026-12-21T07:16:09Z",
+      "version": "1.0.98",
+      "versionDate": "2026-12-21T07:59:39Z",
       "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
       "localizedDescription": "Personal Twitter & Bluesky timeline client.",
       "iconURL": "https://raw.githubusercontent.com/BoxIsMyNamee/blitterski/main/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
-      "size": 2327334,
+      "size": 2331395,
       "subtitle": "Twitter & Bluesky client",
-      "versionDescription": "Fix thread focal detection, exclude Discover More, and add Relay media_entities2 fallback",
+      "versionDescription": "Connect parent/reply threads in feeds and strip X's hidden @mention reply prefix",
       "versions": [
         {
-          "version": "1.0.97",
-          "buildVersion": "97",
-          "date": "2026-12-21T07:16:09Z",
-          "localizedDescription": "Fix thread focal detection, exclude Discover More, and add Relay media_entities2 fallback",
+          "version": "1.0.98",
+          "buildVersion": "98",
+          "date": "2026-12-21T07:59:39Z",
+          "localizedDescription": "Connect parent/reply threads in feeds and strip X's hidden @mention reply prefix",
           "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
-          "size": 2327334,
+          "size": 2331395,
           "minOSVersion": "16.0"
         }
       ]
