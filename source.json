@@ -7,22 +7,22 @@
       "name": "Blitterski",
       "bundleIdentifier": "com.boxismynamee.twitterclient",
       "developerName": "BoxIsMyNamee",
-      "version": "1.0.94",
-      "versionDate": "2026-12-21T06:37:01Z",
+      "version": "1.0.96",
+      "versionDate": "2026-12-21T07:01:57Z",
       "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
       "localizedDescription": "Personal Twitter & Bluesky timeline client.",
       "iconURL": "https://raw.githubusercontent.com/BoxIsMyNamee/blitterski/main/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
-      "size": 2321028,
+      "size": 2327740,
       "subtitle": "Twitter & Bluesky client",
-      "versionDescription": "Only parse tweet-* entries in X home timelines to exclude random conversation replies",
+      "versionDescription": "Make Post.avatarURL mutable for profile avatar backfill",
       "versions": [
         {
-          "version": "1.0.94",
-          "buildVersion": "94",
-          "date": "2026-12-21T06:37:01Z",
-          "localizedDescription": "Only parse tweet-* entries in X home timelines to exclude random conversation replies",
+          "version": "1.0.96",
+          "buildVersion": "96",
+          "date": "2026-12-21T07:01:57Z",
+          "localizedDescription": "Make Post.avatarURL mutable for profile avatar backfill",
           "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
-          "size": 2321028,
+          "size": 2327740,
           "minOSVersion": "16.0"
         }
       ]
