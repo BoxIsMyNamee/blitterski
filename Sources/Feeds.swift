@@ -447,12 +447,14 @@ final class FeedStore: ObservableObject {
             errors += bErrors
 
             // Several Twitter sources take turns; Bluesky is shuffled so refresh feels fresh.
-            // Keep Combined focused on original posts (and reposts of them) by dropping replies.
+            // Keep Combined focused on original posts (and reposts of them) by dropping replies,
+            // and apply the user's minimum-likes threshold if enabled.
+            let minLikes = AppPrefs.shared.combinedMinLikes
             var xs: [Post] = []
             let longest = xlists.map(\.count).max() ?? 0
             for i in 0..<longest { for l in xlists where i < l.count { xs.append(l[i]) } }
-            let cleanX = Self.unique(xs).filter { !$0.isReply }
-            var cleanB = Self.unique(blist).filter { !$0.isReply }.shuffled()
+            let cleanX = Self.unique(xs).filter { !$0.isReply && $0.likeCount >= minLikes }
+            var cleanB = Self.unique(blist).filter { !$0.isReply && $0.likeCount >= minLikes }.shuffled()
             // Keep each Combined page balanced (~1:1) instead of appending a 50+ Bluesky-only tail
             // when Bluesky returns many more posts per page than Twitter.
             if !cleanX.isEmpty && cleanB.count > cleanX.count + 2 {

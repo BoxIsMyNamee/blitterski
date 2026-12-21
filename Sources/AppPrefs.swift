@@ -25,6 +25,11 @@ final class AppPrefs: ObservableObject {
         didSet { UserDefaults.standard.set(compactMode, forKey: "prefs.compactMode") }
     }
 
+    /// Minimum number of likes required for a Twitter or Bluesky post to appear in the Combined feed (0 = off).
+    @Published var combinedMinLikes: Int {
+        didSet { UserDefaults.standard.set(max(0, combinedMinLikes), forKey: "prefs.combinedMinLikes") }
+    }
+
     private var lowerMuted: [String] = []
 
     private init() {
@@ -35,6 +40,8 @@ final class AppPrefs: ObservableObject {
         let savedScale = d.object(forKey: "prefs.postFontScale") as? Double ?? 1.0
         self.postFontScale = min(max(savedScale, 0.85), 1.35)
         self.compactMode = d.object(forKey: "prefs.compactMode") as? Bool ?? false
+        let savedMinLikes = d.object(forKey: "prefs.combinedMinLikes") as? Int ?? 50
+        self.combinedMinLikes = max(0, savedMinLikes)
         rebuildLowercased()
     }
 
@@ -86,6 +93,7 @@ struct AppPrefsBackup: Codable {
     var inAppBrowser: Bool?
     var postFontScale: Double?
     var compactMode: Bool?
+    var combinedMinLikes: Int?
 }
 
 // MARK: - In-app Safari sheet

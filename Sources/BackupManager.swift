@@ -86,7 +86,8 @@ enum BackupManager {
                 mutedWords: AppPrefs.shared.mutedWords,
                 inAppBrowser: AppPrefs.shared.inAppBrowser,
                 postFontScale: AppPrefs.shared.postFontScale,
-                compactMode: AppPrefs.shared.compactMode
+                compactMode: AppPrefs.shared.compactMode,
+                combinedMinLikes: AppPrefs.shared.combinedMinLikes
             )
         )
     }
@@ -197,12 +198,13 @@ enum BackupManager {
             await LocalNotificationManager.shared.restoreSettings(notifSettings, bsky: store.bsky)
         }
 
-        // App preferences (muted words, in-app browser, text size, compact mode)
+        // App preferences (muted words, in-app browser, text size, compact mode, combined like threshold)
         if let p = backup.appPrefs {
             if let mw = p.mutedWords { AppPrefs.shared.mutedWords = mw }
             if let ib = p.inAppBrowser { AppPrefs.shared.inAppBrowser = ib }
             if let fs = p.postFontScale { AppPrefs.shared.postFontScale = min(max(fs, 0.85), 1.35) }
             if let cm = p.compactMode { AppPrefs.shared.compactMode = cm }
+            if let ml = p.combinedMinLikes { AppPrefs.shared.combinedMinLikes = max(0, ml) }
         }
 
         store.toast = "Backup restored!"

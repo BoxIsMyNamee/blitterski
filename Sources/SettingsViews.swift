@@ -102,6 +102,17 @@ struct SettingsView: View {
                     }
                 }
                 NavigationLink {
+                    LikeThresholdSettingsView()
+                } label: {
+                    HStack {
+                        Label("Combined like threshold", systemImage: "heart")
+                        Spacer()
+                        Text(prefs.combinedMinLikes > 0 ? "\(prefs.combinedMinLikes)+" : "Off")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                NavigationLink {
                     MutedWordsView()
                 } label: {
                     HStack {
@@ -1077,4 +1088,83 @@ struct DisplaySettingsView: View {
     }
 }
 
+struct LikeThresholdSettingsView: View {
+    @ObservedObject private var prefs = AppPrefs.shared
+    @EnvironmentObject var theme: Theme
+    @State private var lastNonZero: Int = 50
+    @State private var customText: String = ""
 
+    private let presets: [Int] = [10, 25, 50, 100, 250, 500, 1000]
+
+    private var isEnabled: Binding<Bool> {
+        Binding(
+            get: { prefs.combinedMinLikes > 0 },
+            set: { on in
+                if on {
+                    prefs.combinedMinLikes = max(1, lastNonZero)
+                } else {
+                    if prefs.combinedMinLikes > 0 { lastNonZero = prefs.combinedMinLikes }
+                    prefs.combinedMinLikes = 0
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Hide low-like posts", isOn: isEnabled)
+                if prefs.combinedMinLikes > 0 {
+                    Stepper(value: $prefs.combinedMinLikes, in: 1...100_000, step: 10) {
+                        HStack {
+                            Text("Minimum likes")
+                            Spacer()
+                            Text("\(prefs.combinedMinLikes)+")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    }
+                    HStack {
+                        TextField("Custom number", text: $customText)
+                            .keyboardType(.numberPad)
+                        Button("Set") {
+                            if let n = Int(customText.trimmingCharacters(in: .whitespacesAndNewlines)), n >= 0 {
+                                prefs.combinedMinLikes = n
+                                if n > 0 { lastNonZero = n }
+                                customText = ""
+                            }
+                        }
+                        .disabled(Int(customText.trimmingCharacters(in: .whitespacesAndNewlines)) == nil)
+                    }
+                }
+            } footer: {
+                Text("Hides Twitter and Bluesky posts with fewer than this many likes in your Combined feed. Pull to refresh to apply.")
+            }
+
+            Section("Quick presets") {
+                ForEach(presets, id: \.self) { count in
+                    Button {
+                        prefs.combinedMinLikes = count
+                        lastNonZero = count
+                    } label: {
+                        HStack {
+                            Text("\(count)+ likes")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if prefs.combinedMinLikes == count {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(theme.accent)
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle("Like threshold")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if prefs.combinedMinLikes > 0 { lastNonZero = prefs.combinedMinLikes }
+        }
+    }
+}
