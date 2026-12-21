@@ -428,6 +428,7 @@ final class FeedStore: ObservableObject {
             }
 
             var errors: [Error] = []
+            var xErrors: [Error] = []
             var xlists: [[Post]] = []
             for op in xOps {
                 var (p, e) = await fetchOptionalX(op, more: more)
@@ -437,7 +438,10 @@ final class FeedStore: ObservableObject {
                     if !retry.0.isEmpty { p = retry.0; e = nil }
                 }
                 xlists.append(p)
-                if let e { errors.append(e) }
+                if let e {
+                    errors.append(e)
+                    xErrors.append(e)
+                }
             }
             let (blist, newCursors, bErrors) = await bskyTask.value
             errors += bErrors
@@ -456,6 +460,9 @@ final class FeedStore: ObservableObject {
             }
             let merged = Self.mix(cleanX, cleanB)
             if merged.isEmpty, let e = errors.first { throw e }
+            if !more, cleanX.isEmpty, !xOps.isEmpty, xConnected, let xErr = xErrors.first {
+                toast = xErr.localizedDescription
+            }
             let enc = (try? JSONEncoder().encode(newCursors)).flatMap { String(data: $0, encoding: .utf8) }
             return (merged, newCursors.isEmpty ? nil : enc)
         }
@@ -1236,6 +1243,7 @@ final class FeedStore: ObservableObject {
     }
 
     func applyRestoredAccounts(xCreds: XCredentials?, bskySession: BskySession?, bskyAvatarURL savedAvatar: String?) async {
+        x.reset()
         if let xCreds {
             Secrets.save(xCreds, key: XSession.key)
             xConnected = true

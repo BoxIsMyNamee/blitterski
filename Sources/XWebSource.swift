@@ -190,6 +190,10 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         }
     }
 
+    func reset() {
+        currentOp = nil
+    }
+
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {}
 
     private func handle(url: String, body: String) {
@@ -199,12 +203,27 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         guard let op = XOp(rawValue: opName) else { return }
 
         if op == wanted {
-            guard let cont = pending, let data = body.data(using: .utf8) else { return }
-            pending = nil
-            currentOp = op
-            Task.detached(priority: .userInitiated) {
-                do { cont.resume(returning: try XTimelineParser.parse(data)) }
-                catch { cont.resume(throwing: error) }
+            guard pending != nil, let data = body.data(using: .utf8) else { return }
+            let token = pendingToken
+            Task.detached(priority: .userInitiated) { [weak self] in
+                do {
+                    let posts = try XTimelineParser.parse(data)
+                    await MainActor.run {
+                        guard let self, self.pendingToken == token, let cont = self.pending else { return }
+                        // Ignore empty/cursor-only prefetch responses so a real timeline response can fulfill it.
+                        guard !posts.isEmpty else { return }
+                        self.pending = nil
+                        self.currentOp = op
+                        cont.resume(returning: posts)
+                    }
+                } catch {
+                    await MainActor.run {
+                        guard let self, self.pendingToken == token, let cont = self.pending else { return }
+                        self.pending = nil
+                        self.currentOp = nil
+                        cont.resume(throwing: error)
+                    }
+                }
             }
         } else if !triedTab, pending != nil {
             // The page opened on the other tab ("For you" vs "Following"). Click ours.

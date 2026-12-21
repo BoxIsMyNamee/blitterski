@@ -32,19 +32,21 @@ enum XSession {
             ("auth_token", creds.authToken, true),
             ("ct0", creds.ct0, false),
         ]
-        for (name, val, httpOnly) in pairs {
-            var props: [HTTPCookiePropertyKey: Any] = [
-                .domain: ".x.com",
-                .path: "/",
-                .name: name,
-                .value: val,
-                .secure: "TRUE",
-                .expires: Date().addingTimeInterval(86_400 * 365),
-            ]
-            if httpOnly { props[.init("HttpOnly")] = "TRUE" }
-            if let cookie = HTTPCookie(properties: props) {
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    store.setCookie(cookie) { cont.resume() }
+        for domain in [".x.com", ".twitter.com"] {
+            for (name, val, httpOnly) in pairs {
+                var props: [HTTPCookiePropertyKey: Any] = [
+                    .domain: domain,
+                    .path: "/",
+                    .name: name,
+                    .value: val,
+                    .secure: "TRUE",
+                    .expires: Date().addingTimeInterval(86_400 * 365),
+                ]
+                if httpOnly { props[.init("HttpOnly")] = "TRUE" }
+                if let cookie = HTTPCookie(properties: props) {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        store.setCookie(cookie) { cont.resume() }
+                    }
                 }
             }
         }

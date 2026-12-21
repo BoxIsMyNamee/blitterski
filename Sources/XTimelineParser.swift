@@ -19,23 +19,53 @@ enum XTimelineParser {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw XError.badResponse
         }
-        let instructions = dig(root, ["data", "home", "home_timeline_urt", "instructions"]) as? [[String: Any]] ?? []
+        let instructions = (dig(root, ["data", "home", "home_timeline_urt", "instructions"]) as? [[String: Any]])
+            ?? findInstructions(in: root)
         var posts: [Post] = []
+        var seen = Set<String>()
+
+        func collect(_ container: [String: Any], entryId: String?) {
+            if isPromoted(container, entryId: entryId) { return }
+            guard var r = dig(container, ["itemContent", "tweet_results", "result"]) as? [String: Any],
+                  r["promotedMetadata"] == nil else { return }
+            if let inner = r["tweet"] as? [String: Any] { r = inner } // TweetWithVisibilityResults
+            guard r["promotedMetadata"] == nil, let p = post(from: r), seen.insert(p.id).inserted else { return }
+            posts.append(p)
+        }
+
         for ins in instructions {
-            guard let entries = ins["entries"] as? [[String: Any]] else { continue }
-            for e in entries {
-                // Only plain tweets: skips cursors, promoted items, who-to-follow, conversation modules.
+            if let entry = ins["entry"] as? [String: Any],
+               let content = entry["content"] as? [String: Any] {
+                let eid = entry["entryId"] as? String ?? ""
+                if eid.hasPrefix("tweet-") { collect(content, entryId: eid) }
+            }
+            for e in (ins["entries"] as? [[String: Any]]) ?? [] {
                 let entryId = e["entryId"] as? String ?? ""
-                guard entryId.hasPrefix("tweet-"),
-                      let content = e["content"] as? [String: Any],
-                      !isPromoted(content, entryId: entryId),
-                      var r = dig(content, ["itemContent", "tweet_results", "result"]) as? [String: Any],
-                      r["promotedMetadata"] == nil
-                else { continue }
-                if let inner = r["tweet"] as? [String: Any] { r = inner } // TweetWithVisibilityResults
-                if let p = post(from: r) { posts.append(p) }
+                guard let content = e["content"] as? [String: Any] else { continue }
+                if entryId.hasPrefix("tweet-") {
+                    collect(content, entryId: entryId)
+                } else if entryId.hasPrefix("home-conversation-") {
+                    for it in (content["items"] as? [[String: Any]]) ?? [] {
+                        let itemID = it["entryId"] as? String
+                        if isPromoted(it, entryId: itemID) { continue }
+                        if let item = it["item"] as? [String: Any] {
+                            collect(item, entryId: itemID)
+                        }
+                    }
+                }
             }
         }
+
+        if posts.isEmpty, let errors = root["errors"] as? [[String: Any]], !errors.isEmpty {
+            let authCodes: Set<Int> = [32, 64, 239, 326]
+            let isAuth = errors.contains { err in
+                if let code = intVal(err["code"]), authCodes.contains(code) { return true }
+                let msg = (err["message"] as? String ?? "").lowercased()
+                return msg.contains("authenticate") || msg.contains("unauthorized") || msg.contains("login")
+            }
+            if isAuth { throw XError.notLoggedIn }
+        }
+
         return posts
     }
 
