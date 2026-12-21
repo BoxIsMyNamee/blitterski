@@ -7,22 +7,22 @@
       "name": "Blitterski",
       "bundleIdentifier": "com.boxismynamee.twitterclient",
       "developerName": "BoxIsMyNamee",
-      "version": "1.0.88",
-      "versionDate": "2026-12-21T01:24:58Z",
+      "version": "1.0.89",
+      "versionDate": "2026-12-21T04:56:23Z",
       "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
       "localizedDescription": "Personal Twitter & Bluesky timeline client.",
       "iconURL": "https://raw.githubusercontent.com/BoxIsMyNamee/blitterski/main/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
-      "size": 2278861,
+      "size": 2280185,
       "subtitle": "Twitter & Bluesky client",
-      "versionDescription": "Drop blank X ghost tweets, broaden Base UI tab click + DOM fallback, and log tweet keys",
+      "versionDescription": "Add sanitized Copy Twitter debug info button to inspect new X Relay tweet keys",
       "versions": [
         {
-          "version": "1.0.88",
-          "buildVersion": "88",
-          "date": "2026-12-21T01:24:58Z",
-          "localizedDescription": "Drop blank X ghost tweets, broaden Base UI tab click + DOM fallback, and log tweet keys",
+          "version": "1.0.89",
+          "buildVersion": "89",
+          "date": "2026-12-21T04:56:23Z",
+          "localizedDescription": "Add sanitized Copy Twitter debug info button to inspect new X Relay tweet keys",
           "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
-          "size": 2278861,
+          "size": 2280185,
           "minOSVersion": "16.0"
         }
       ]
