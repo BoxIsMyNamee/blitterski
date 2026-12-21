@@ -36,33 +36,21 @@ enum XTimelineParser {
 
         for ins in instructions {
             if let entry = ins["entry"] as? [String: Any],
+               let entryId = entry["entryId"] as? String,
+               entryId.hasPrefix("tweet-"),
                let content = entry["content"] as? [String: Any] {
-                let eid = entry["entryId"] as? String ?? ""
-                if !eid.lowercased().contains("promoted") {
-                    collect(content, entryId: eid)
-                }
+                collect(content, entryId: entryId)
             }
             for e in (ins["entries"] as? [[String: Any]]) ?? [] {
+                // Only plain tweets: skips cursors, promoted items, who-to-follow, and home-conversation reply modules.
                 let entryId = e["entryId"] as? String ?? ""
-                let lower = entryId.lowercased()
-                if lower.contains("promoted") || lower.hasPrefix("cursor-") || lower.hasPrefix("who-to-follow") {
-                    continue
-                }
-                guard let content = e["content"] as? [String: Any] else { continue }
+                guard entryId.hasPrefix("tweet-"),
+                      let content = e["content"] as? [String: Any] else { continue }
                 collect(content, entryId: entryId)
-                for it in (content["items"] as? [[String: Any]]) ?? [] {
-                    let itemID = it["entryId"] as? String
-                    if isPromoted(it, entryId: itemID) { continue }
-                    if let item = it["item"] as? [String: Any] {
-                        collect(item, entryId: itemID)
-                    } else {
-                        collect(it, entryId: itemID)
-                    }
-                }
             }
         }
 
-        // Fallback: if X restructured the timeline envelope, recursively find non-promoted tweet_results.
+        // Fallback: only if X ever stops using tweet-* entryIds altogether.
         if posts.isEmpty {
             collectTweetsRecursively(in: root, into: &posts, seen: &seen)
         }
