@@ -9,7 +9,13 @@ struct PostRow: View {
     var threadLineAbove: Bool = false
     var threadLineBelow: Bool = false
     @Environment(\.openProfile) private var openProfile
+    @EnvironmentObject private var theme: Theme
     @ObservedObject private var prefs = AppPrefs.shared
+    @State private var expandedText = false
+
+    private var isLongText: Bool {
+        post.text.count > 300 || post.text.components(separatedBy: "\n").count > 7
+    }
 
     var body: some View {
         let avSize = prefs.avatarSize
@@ -49,7 +55,19 @@ struct PostRow: View {
                     if !post.text.isEmpty {
                         RichText(text: post.text, network: post.network)
                             .font(.system(size: prefs.bodyFontSize))
+                            .lineLimit(isLongText && !expandedText ? 8 : nil)
                             .fixedSize(horizontal: false, vertical: true)
+                        if isLongText {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) { expandedText.toggle() }
+                            } label: {
+                                Text(expandedText ? "Show less" : "Show more")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(theme.accent)
+                                    .padding(.vertical, 2)
+                            }
+                            .buttonStyle(.plain)
+                        }
                         PostTranslationView(post: post, showWhenForeignOnly: true)
                     }
                     if let poll = post.poll {

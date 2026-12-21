@@ -153,7 +153,8 @@ enum XTimelineParser {
     /// Parents (above the focal tweet) and replies (below the focal tweet) from a TweetDetail response.
     static func parseThread(_ data: Data, focalID: String) -> (parents: [Post], replies: [Post]) {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return ([], []) }
-        let instructions = dig(root, ["data", "threaded_conversation_with_injections_v2", "instructions"]) as? [[String: Any]] ?? []
+        let instructions = (dig(root, ["data", "threaded_conversation_with_injections_v2", "instructions"]) as? [[String: Any]])
+            ?? findInstructions(in: root)
         var parents: [Post] = []
         var replies: [Post] = []
         var seen = Set<String>([focalID])
@@ -467,7 +468,9 @@ enum XTimelineParser {
         var videos: [PostVideo] = []
         var imageRatio: CGFloat?
         for m in media {
-            if let short = m["url"] as? String { text = text.replacingOccurrences(of: short, with: "") }
+            if let short = (m["url"] as? String) ?? (m["short_url"] as? String) {
+                text = text.replacingOccurrences(of: short, with: "")
+            }
             let info = (m["media_info"] as? [String: Any]) ?? m
             let rawType = (m["type"] as? String) ?? (info["__typename"] as? String) ?? ""
             let lowerType = rawType.lowercased()
@@ -528,6 +531,13 @@ enum XTimelineParser {
             }
         }
         text = decodeEntities(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !images.isEmpty || !videos.isEmpty || quote != nil {
+            text = text.replacingOccurrences(
+                of: #"\s*https?://t\.co/[A-Za-z0-9]+$"#,
+                with: "",
+                options: .regularExpression
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
 
         // Timestamp: Relay details.created_at_ms (epoch ms) or classic legacy.created_at (RFC2822).
         let date: Date = {

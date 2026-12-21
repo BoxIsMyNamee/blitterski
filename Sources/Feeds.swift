@@ -975,6 +975,17 @@ final class FeedStore: ObservableObject {
         let key = "thread:\(post.id)"
         let pKey = "parents:\(post.id)"
         var s = states[key] ?? State()
+        if post.network == .x && post.replyCount == 0 && !post.isReply {
+            var ps = State()
+            ps.loadedOnce = true
+            states[pKey] = ps
+            s.posts = []
+            s.error = nil
+            s.loadedOnce = true
+            s.loading = false
+            states[key] = s
+            return
+        }
         s.loading = true
         states[key] = s
         do {

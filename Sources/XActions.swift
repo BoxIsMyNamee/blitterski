@@ -83,16 +83,17 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {}
 
     private func handleCapture(url: String, body: String) {
-        if url.contains("/TweetDetail") {
+        let lower = url.lowercased()
+        if lower.contains("/tweetdetail") || lower.contains("/postdetail") || lower.contains("conversation") {
             handleDetail(url: url, body: body)
-        } else if url.contains("/Search") {
+        } else if lower.contains("/search") {
             handleSearch(body: body)
-        } else if url.contains("/UserByScreenName") || url.contains("/UserByRestId") {
+        } else if lower.contains("/userbyscreenname") || lower.contains("/userbyrestid") {
             if let u = XTimelineParser.parseUserByScreenName(Data(body.utf8)) {
                 capturedProfile = u
                 onProfileCallback?(u)
             }
-        } else if url.contains("/UserTweets") {
+        } else if lower.contains("/usertweets") {
             handleUserTweets(body: body)
         }
     }
@@ -100,7 +101,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private func handleDetail(url: String, body: String) {
         guard let targetID = detailTargetID, detailCont != nil else { return }
         if url.contains("focalTweetId") && !url.contains(targetID) { return }
-        guard body.contains("threaded_conversation_with_injections_v2") else { return }
+        guard body.contains("threaded_conversation") || body.contains("instructions") else { return }
         let token = detailToken
         let data = Data(body.utf8)
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -343,7 +344,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private static let detailHook = """
     (function(){
       const post = (url, body) => window.webkit.messageHandlers.xdetail.postMessage({url: url, body: body});
-      const wanted = u => /\\/graphql\\/[^/]+\\/(TweetDetail|Search|User|Profile)/i.test(u || '');
+      const wanted = u => /\\/graphql\\/[^/]+\\/(TweetDetail|PostDetail|Conversation|Search|User|Profile)/i.test(u || '');
       const of = window.fetch;
       window.fetch = async function(...args) {
         const res = await of.apply(this, args);
@@ -400,7 +401,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         }
 
         // Fallback / cold load: load the URL directly and return the instant TweetDetail arrives.
-        let loadResult = await waitForDetail(focalID: id, timeout: 24.0) {
+        let loadResult = await waitForDetail(focalID: id, timeout: 12.0) {
             self.freshLoad(statusURL)
         }
         try Task.checkCancellation()
@@ -408,7 +409,76 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         if (webView.url?.path.lowercased() ?? "").contains("/login") {
             throw XError.notLoggedIn
         }
-        throw XError.timeout
+        // DOM fallback: if X's new Relay page rendered replies without matching our GraphQL op name, scrape them.
+        let dom = await scrapeThreadFromDOM(focalID: id)
+        if !dom.parents.isEmpty || !dom.replies.isEmpty {
+            return dom
+        }
+        return ([], [])
+    }
+
+    private func scrapeThreadFromDOM(focalID: String) async -> (parents: [Post], replies: [Post]) {
+        let js = """
+        (function(focalID){
+          const parents = [], replies = [];
+          const seen = new Set([focalID]);
+          let sawFocal = false;
+          const arts = document.querySelectorAll('article[data-testid="tweet"], article');
+          for (const a of arts) {
+            try {
+              const link = a.querySelector('a[href*="/status/"] time')?.closest('a')
+                || a.querySelector('a[href*="/status/"]');
+              const href = link?.getAttribute('href') || '';
+              const m = href.match(/^\\/([^/]+)\\/status\\/(\\d+)/);
+              if (!m) continue;
+              const handle = m[1], id = m[2];
+              if (id === focalID) { sawFocal = true; continue; }
+              if (seen.has(id)) continue;
+              seen.add(id);
+              const nameEl = a.querySelector('[data-testid="User-Name"] span');
+              const name = (nameEl?.textContent || handle).trim();
+              const textEl = a.querySelector('[data-testid="tweetText"]') || a.querySelector('div[lang]');
+              const text = (textEl?.innerText || '').trim();
+              const dt = a.querySelector('time')?.getAttribute('datetime') || '';
+              const av = a.querySelector('[data-testid="Tweet-User-Avatar"] img')?.src
+                || a.querySelector('img[src*="profile_images"]')?.src || '';
+              const imgs = Array.from(a.querySelectorAll('[data-testid="tweetPhoto"] img, img[src*="pbs.twimg.com/media"]'))
+                .map(i => i.src).filter(Boolean);
+              if (!text && imgs.length === 0) continue;
+              const item = { id, handle, name, text, dt, av, imgs };
+              if (sawFocal) replies.push(item); else parents.push(item);
+            } catch (e) {}
+          }
+          return JSON.stringify({ parents, replies });
+        })(\(Self.jsString(focalID)));
+        """
+        guard let raw = (try? await webView.evaluateJavaScript(js)) as? String,
+              let data = raw.data(using: .utf8),
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return ([], [])
+        }
+        func mapItems(_ arr: [[String: Any]]) -> [Post] {
+            arr.compactMap { item in
+                guard let id = item["id"] as? String,
+                      let handle = item["handle"] as? String else { return nil }
+                let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? handle
+                let text = (item["text"] as? String) ?? ""
+                let imgs = ((item["imgs"] as? [String]) ?? []).compactMap(URL.init(string:))
+                guard !text.isEmpty || !imgs.isEmpty else { return nil }
+                let dtStr = (item["dt"] as? String) ?? ""
+                let date = dtStr.isEmpty ? Date() : BlueskyClient.parseDate(dtStr)
+                let avStr = (item["av"] as? String)?.replacingOccurrences(of: "_normal.", with: "_bigger.")
+                let avURL = avStr.flatMap { $0.isEmpty ? nil : URL(string: $0) }
+                return Post(
+                    id: id, network: .x, authorHandle: handle, authorName: name,
+                    avatarURL: avURL, text: text, createdAt: date, images: imgs,
+                    url: URL(string: "https://x.com/\(handle)/status/\(id)")
+                )
+            }
+        }
+        let p = mapItems((dict["parents"] as? [[String: Any]]) ?? [])
+        let r = mapItems((dict["replies"] as? [[String: Any]]) ?? [])
+        return (p, r)
     }
 
     func replies(statusURL: URL) async throws -> [Post] {
@@ -608,7 +678,11 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     };
     const clickEl = el => { el.scrollIntoView({block: 'center'}); el.click(); };
     const typeInto = async (t) => {
-      const box = await waitFor(() => document.querySelector('[data-testid="tweetTextarea_0"]'));
+      const box = await waitFor(() =>
+        document.querySelector('[data-testid="tweetTextarea_0"]') ||
+        document.querySelector('[role="textbox"][contenteditable="true"]') ||
+        document.querySelector('[contenteditable="true"]')
+      );
       if (!box) return false;
       box.focus();
       await sleep(300);
@@ -632,34 +706,105 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
       return await submit();
     }
 
+    const findActionBtn = (root, kind) => {
+      if (!root) return null;
+      const direct = root.querySelector('[data-testid="' + kind + '"]');
+      if (direct) return direct;
+      const btns = Array.from(root.querySelectorAll('button, [role="button"]'));
+      if (kind === 'like') {
+        return btns.find(el => {
+          const l = (el.getAttribute('aria-label') || '').trim();
+          return /\blike\b/i.test(l) && !/\bunlike\b|\bliked\b/i.test(l) && el.getAttribute('aria-pressed') !== 'true';
+        }) || null;
+      }
+      if (kind === 'unlike') {
+        return btns.find(el => {
+          const l = (el.getAttribute('aria-label') || '').trim();
+          return /\bunlike\b|\bliked\b/i.test(l) || (/\blike\b/i.test(l) && el.getAttribute('aria-pressed') === 'true');
+        }) || null;
+      }
+      if (kind === 'retweet') {
+        return btns.find(el => {
+          const l = (el.getAttribute('aria-label') || '').trim();
+          return /\brepost\b|\bretweet\b/i.test(l) && !/\bundo\b|\bunrepost\b|\bunretweet\b|\breposted\b|\bretweeted\b/i.test(l) && el.getAttribute('aria-pressed') !== 'true';
+        }) || null;
+      }
+      if (kind === 'unretweet') {
+        return btns.find(el => {
+          const l = (el.getAttribute('aria-label') || '').trim();
+          return /\bundo\b.*\b(repost|retweet)\b|\bunrepost\b|\bunretweet\b|\breposted\b|\bretweeted\b/i.test(l) || (/\brepost\b|\bretweet\b/i.test(l) && el.getAttribute('aria-pressed') === 'true');
+        }) || null;
+      }
+      if (kind === 'reply') {
+        return btns.find(el => /\breply\b/i.test(el.getAttribute('aria-label') || '')) || null;
+      }
+      if (kind === 'caret') {
+        return btns.find(el => /^more\b/i.test((el.getAttribute('aria-label') || '').trim())) || null;
+      }
+      return null;
+    };
+    const hasAnyAction = (root) => !!(
+      findActionBtn(root, 'like') ||
+      findActionBtn(root, 'unlike') ||
+      findActionBtn(root, 'reply')
+    );
+
     const art = await waitFor(() => {
       const t = document.querySelector('a[href*="/status/' + id + '"] time');
-      return t ? t.closest('article') : null;
+      const a1 = t ? t.closest('article') : null;
+      if (a1 && hasAnyAction(a1)) return a1;
+      const link = document.querySelector('a[href*="/status/' + id + '"]');
+      const a2 = link ? link.closest('article') : null;
+      if (a2 && hasAnyAction(a2)) return a2;
+      const articles = Array.from(document.querySelectorAll('article'));
+      const byHref = articles.find(a => a.querySelector('a[href*="/status/' + id + '"]') && hasAnyAction(a));
+      if (byHref) return byHref;
+      const byTestId = document.querySelector('article[data-testid="tweet"]');
+      if (byTestId && hasAnyAction(byTestId)) return byTestId;
+      const firstArt = articles.find(hasAnyAction);
+      if (firstArt) return firstArt;
+      const main = document.querySelector('main');
+      if (main && hasAnyAction(main)) return main;
+      return null;
     });
     if (!art) return 'tweet-not-found';
 
     if (op === 'like' || op === 'unlike') {
-      const b = art.querySelector('[data-testid="' + op + '"]');
-      if (!b) return 'already';
+      const b = findActionBtn(art, op);
+      if (!b) {
+        const opp = findActionBtn(art, op === 'like' ? 'unlike' : 'like');
+        return opp ? 'already' : (op + '-button-not-found');
+      }
       clickEl(b); await sleep(800); return 'ok';
     }
     if (op === 'retweet' || op === 'unretweet') {
-      const b = art.querySelector('[data-testid="' + op + '"]');
-      if (!b) return 'already';
+      const b = findActionBtn(art, op);
+      if (!b) {
+        const opp = findActionBtn(art, op === 'retweet' ? 'unretweet' : 'retweet');
+        return opp ? 'already' : (op + '-button-not-found');
+      }
       clickEl(b);
-      const c = await waitFor(() => document.querySelector('[data-testid="' + op + 'Confirm"]'));
+      const c = await waitFor(() => {
+        const direct = document.querySelector('[data-testid="' + op + 'Confirm"]');
+        if (direct) return direct;
+        const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"]'));
+        return items.find(el => op === 'unretweet'
+          ? /undo\s+(repost|retweet)/i.test(el.textContent || '')
+          : /^\s*(repost|retweet)\s*$/i.test(el.textContent || '')
+        ) || null;
+      });
       if (!c) return 'confirm-not-found';
       c.click(); await sleep(800); return 'ok';
     }
     if (op === 'reply') {
-      const b = art.querySelector('[data-testid="reply"]');
+      const b = findActionBtn(art, 'reply');
       if (!b) return 'reply-button-not-found';
       clickEl(b);
       if (!(await typeInto(text))) return 'editor-not-found';
       return await submit();
     }
     if (op === 'notInterested') {
-      const b = art.querySelector('[data-testid="caret"]');
+      const b = findActionBtn(art, 'caret');
       if (!b) return 'caret-not-found';
       clickEl(b);
       const item = await waitFor(() => {

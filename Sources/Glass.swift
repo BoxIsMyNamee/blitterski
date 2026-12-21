@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Real Liquid Glass on iOS 26 (needs the Xcode 26 SDK at build time), blurred material before that.
 extension View {
@@ -67,28 +68,29 @@ struct FloatingBars: View {
     }
 }
 
-/// Floating feed switcher pill (evenly spaced when tabs fit, horizontally scrollable when they overflow)
+/// Floating feed switcher pill (evenly spaced and swipeable when tabs fit, horizontally scrollable when they overflow)
 /// paired with a separate round compose button.
 struct FeedSwitcherRow: View {
     @EnvironmentObject var nav: Nav
     @EnvironmentObject var config: FeedConfig
     @EnvironmentObject var theme: Theme
+    @State private var trackWidth: CGFloat = 0
+    @State private var dragIndex: Int? = nil
+    @State private var dragLocationX: CGFloat? = nil
+
+    private var isDragging: Bool { dragLocationX != nil }
 
     var body: some View {
         HStack(spacing: 10) {
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 2) {
-                    ForEach(config.shown) { f in
-                        feedButton(f, expand: true)
-                    }
-                }
-                .padding(4)
+                swipeablePill
+                    .padding(4)
 
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 2) {
                             ForEach(config.shown) { f in
-                                feedButton(f, expand: false)
+                                feedButton(f)
                                     .id(f.id)
                             }
                         }
@@ -115,7 +117,98 @@ struct FeedSwitcherRow: View {
         }
     }
 
-    private func feedButton(_ f: FeedDef, expand: Bool) -> some View {
+    private var swipeablePill: some View {
+        let feeds = config.shown
+        let activeIdx = feeds.firstIndex(where: { $0.id == nav.feed }) ?? 0
+        let highlightedIdx = dragIndex ?? activeIdx
+
+        return HStack(spacing: 2) {
+            ForEach(Array(feeds.enumerated()), id: \.element.id) { idx, f in
+                let on = idx == highlightedIdx
+                Text(config.title(f))
+                    .font(.subheadline.weight(on ? .semibold : .regular))
+                    .foregroundStyle(on ? theme.accent : Color.primary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Capsule())
+            }
+        }
+        .background(alignment: .leading) {
+            GeometryReader { geo in
+                let w = geo.size.width
+                let n = max(1, feeds.count)
+                let spacing: CGFloat = 2
+                let segW = max(1, (w - CGFloat(n - 1) * spacing) / CGFloat(n))
+                let restingX = CGFloat(activeIdx) * (segW + spacing)
+                let pillX: CGFloat = {
+                    if let x = dragLocationX {
+                        return min(max(0, x - segW / 2), max(0, w - segW))
+                    }
+                    return restingX
+                }()
+                Capsule()
+                    .fill(theme.accent.opacity(isDragging ? 0.24 : 0.18))
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(theme.accent.opacity(isDragging ? 0.35 : 0.12), lineWidth: 0.5)
+                    )
+                    .frame(width: segW, height: geo.size.height)
+                    .scaleEffect(isDragging ? 1.03 : 1.0)
+                    .offset(x: pillX)
+                    .animation(.interactiveSpring(response: 0.28, dampingFraction: 0.82), value: activeIdx)
+                    .animation(.interactiveSpring(response: 0.2, dampingFraction: 0.85), value: isDragging)
+                    .onAppear { trackWidth = w }
+                    .onChange(of: w) { trackWidth = $0 }
+            }
+        }
+        .contentShape(Capsule())
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                .onChanged { value in
+                    guard !feeds.isEmpty, trackWidth > 0 else { return }
+                    let idx = segmentIndex(for: value.location.x, width: trackWidth, count: feeds.count)
+                    if abs(value.translation.width) > 4 || dragLocationX != nil {
+                        dragLocationX = value.location.x
+                        if dragIndex != idx {
+                            if dragIndex != nil {
+                                UISelectionFeedbackGenerator().selectionChanged()
+                            }
+                            dragIndex = idx
+                        }
+                    }
+                }
+                .onEnded { value in
+                    guard !feeds.isEmpty, trackWidth > 0 else {
+                        dragIndex = nil
+                        dragLocationX = nil
+                        return
+                    }
+                    let wasDrag = dragLocationX != nil
+                    let idx = segmentIndex(for: value.location.x, width: trackWidth, count: feeds.count)
+                    let target = feeds[idx]
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        dragIndex = nil
+                        dragLocationX = nil
+                        if !wasDrag && nav.feed == target.id {
+                            nav.triggerScrollToTop()
+                        } else if nav.feed != target.id {
+                            nav.feed = target.id
+                        }
+                    }
+                }
+        )
+    }
+
+    private func segmentIndex(for x: CGFloat, width: CGFloat, count: Int) -> Int {
+        guard count > 0, width > 0 else { return 0 }
+        let raw = Int(floor((x / width) * CGFloat(count)))
+        return min(max(0, raw), count - 1)
+    }
+
+    private func feedButton(_ f: FeedDef) -> some View {
         let on = nav.feed == f.id
         return Button {
             if on {
@@ -131,8 +224,8 @@ struct FeedSwitcherRow: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
-                .frame(maxWidth: expand ? .infinity : nil)
                 .background(on ? theme.accent.opacity(0.18) : Color.clear, in: Capsule())
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }
