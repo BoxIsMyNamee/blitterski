@@ -7,22 +7,22 @@
       "name": "Blitterski",
       "bundleIdentifier": "com.boxismynamee.twitterclient",
       "developerName": "BoxIsMyNamee",
-      "version": "1.0.99",
-      "versionDate": "2026-12-21T08:14:46Z",
+      "version": "1.0.100",
+      "versionDate": "2026-12-23T23:49:17Z",
       "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
       "localizedDescription": "Personal Twitter & Bluesky timeline client.",
       "iconURL": "https://raw.githubusercontent.com/BoxIsMyNamee/blitterski/main/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
-      "size": 2347036,
+      "size": 2353882,
       "subtitle": "Twitter & Bluesky client",
-      "versionDescription": "Add configurable Combined feed like threshold setting (default 50+)",
+      "versionDescription": "Fix reply thread connectors, display names, timestamps, and counts on X status pages",
       "versions": [
         {
-          "version": "1.0.99",
-          "buildVersion": "99",
-          "date": "2026-12-21T08:14:46Z",
-          "localizedDescription": "Add configurable Combined feed like threshold setting (default 50+)",
+          "version": "1.0.100",
+          "buildVersion": "100",
+          "date": "2026-12-23T23:49:17Z",
+          "localizedDescription": "Fix reply thread connectors, display names, timestamps, and counts on X status pages",
           "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
-          "size": 2347036,
+          "size": 2353882,
           "minOSVersion": "16.0"
         }
       ]
