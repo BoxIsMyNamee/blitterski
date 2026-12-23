@@ -481,14 +481,15 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
       window.fetch = async function(...args) {
         const res = await of.apply(this, args);
         try {
-          const u = (typeof args[0] === 'string') ? args[0] : (args[0] && args[0].url);
+          const a0 = args[0];
+          const u = (typeof a0 === 'string') ? a0 : (a0 && (a0.url || a0.href)) || '';
           if (wanted(u)) res.clone().text().then(t => post(u, t));
         } catch (e) {}
         return res;
       };
       const oo = XMLHttpRequest.prototype.open;
       XMLHttpRequest.prototype.open = function(m, u) {
-        this.__u = u;
+        this.__u = (typeof u === 'string') ? u : (u && u.href) || '';
         this.addEventListener('load', () => { try { if (wanted(this.__u)) post(this.__u, this.responseText); } catch (e) {} });
         return oo.apply(this, arguments);
       };
@@ -549,6 +550,42 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         return ([], [])
     }
 
+    private static func parseDOMDate(_ iso: String, relative: String) -> Date {
+        if !iso.isEmpty { return BlueskyClient.parseDate(iso) }
+        let s = relative.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return Date() }
+        let lower = s.lowercased()
+        if lower == "now" || lower == "just now" { return Date() }
+        // Relative short forms like "12s", "5m", "3h", "2d"
+        if let last = lower.last, let num = Double(lower.dropLast()) {
+            switch last {
+            case "s": return Date().addingTimeInterval(-num)
+            case "m": return Date().addingTimeInterval(-num * 60)
+            case "h": return Date().addingTimeInterval(-num * 3600)
+            case "d": return Date().addingTimeInterval(-num * 86400)
+            default: break
+            }
+        }
+        // Short calendar dates like "Dec 20" or "Dec 20, 2025"
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        for fmt in ["MMM d, yyyy", "MMM d"] {
+            df.dateFormat = fmt
+            if let d = df.date(from: s) {
+                if fmt == "MMM d" {
+                    let cal = Calendar.current
+                    var comps = cal.dateComponents([.month, .day], from: d)
+                    comps.year = cal.component(.year, from: Date())
+                    if let candidate = cal.date(from: comps) {
+                        return candidate > Date() ? (cal.date(byAdding: .year, value: -1, to: candidate) ?? candidate) : candidate
+                    }
+                }
+                return d
+            }
+        }
+        return Date()
+    }
+
     private func scrapeThreadFromDOM(focalID: String) async -> (parents: [Post], replies: [Post]) {
         let js = """
         (function(focalID){
@@ -567,6 +604,61 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             }
             return '';
           };
+          const findName = (a, handle) => {
+            const u = a.querySelector('[data-testid="User-Name"] span');
+            const ut = (u?.textContent || '').trim();
+            if (ut && !ut.startsWith('@')) return ut;
+            const target = '/' + handle.toLowerCase();
+            for (const al of a.querySelectorAll('a[href]')) {
+              if ((al.getAttribute('href') || '').toLowerCase() !== target) continue;
+              const lines = (al.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+              const cand = lines.find(s => !s.startsWith('@') && s.toLowerCase() !== handle.toLowerCase());
+              if (cand) return cand;
+            }
+            return handle;
+          };
+          const parseCount = (raw) => {
+            const s = (raw || '').replace(/,/g, '').trim();
+            const m = s.match(/(\\d+(?:\\.\\d+)?)\\s*([KkMm])?/);
+            if (!m) return 0;
+            let n = parseFloat(m[1]);
+            const suf = (m[2] || '').toLowerCase();
+            if (suf === 'k') n *= 1000;
+            else if (suf === 'm') n *= 1000000;
+            return Math.round(n);
+          };
+          const readActionCount = (a, testIds, labelRe) => {
+            for (const tid of testIds) {
+              const el = a.querySelector('[data-testid="' + tid + '"]');
+              if (el) {
+                const txt = (el.innerText || '').trim();
+                if (txt) return parseCount(txt);
+                const al = el.getAttribute('aria-label') || '';
+                if (/\\d/.test(al)) return parseCount(al);
+              }
+            }
+            for (const b of a.querySelectorAll('button, [role="button"]')) {
+              const al = (b.getAttribute('aria-label') || '').trim();
+              if (labelRe.test(al)) {
+                const txt = (b.innerText || '').trim();
+                if (txt) return parseCount(txt);
+                if (/\\d/.test(al)) return parseCount(al);
+              }
+            }
+            return 0;
+          };
+          const hasLineBelow = (a) => {
+            const ar = a.getBoundingClientRect();
+            if (ar.height < 20) return false;
+            for (const d of a.querySelectorAll('div, span')) {
+              const r = d.getBoundingClientRect();
+              if (r.width >= 1 && r.width <= 4 && r.height >= 14 && (r.left - ar.left) < 75 && r.bottom >= ar.bottom - 20) {
+                const bg = getComputedStyle(d).backgroundColor;
+                if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') return true;
+              }
+            }
+            return false;
+          };
           // Find the vertical position of any "Discover more" heading so we stop before unrelated recommended tweets.
           let discoverTop = Infinity;
           for (const h of document.querySelectorAll('h2, span, div[dir="ltr"]')) {
@@ -578,6 +670,9 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
           }
           const arts = Array.from(document.querySelectorAll('article[data-testid="tweet"], article'));
           const focalIdx = arts.findIndex(a => !!a.querySelector('a[href*="/status/' + focalID + '"]'));
+          let prevReplyID = null;
+          let prevReplyHandle = null;
+          let prevHadLine = false;
           for (let i = 0; i < arts.length; i++) {
             const a = arts[i];
             try {
@@ -596,22 +691,37 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
               if (id === focalID) { sawFocal = true; continue; }
               if (seen.has(id)) continue;
               seen.add(id);
-              let name = (a.querySelector('[data-testid="User-Name"] span')?.textContent || '').trim();
-              if (!name || name.startsWith('@')) {
-                const authorLink = a.querySelector('a[href="/' + handle + '"]');
-                const cand = (authorLink?.innerText || '').split('\\n').map(s => s.trim()).find(s => s && !s.startsWith('@'));
-                if (cand) name = cand;
-              }
-              if (!name) name = handle;
+              const name = findName(a, handle);
               const textEl = a.querySelector('[data-testid="tweetText"]') || a.querySelector('div[lang]');
               const text = (textEl?.innerText || '').trim();
-              const dt = a.querySelector('time')?.getAttribute('datetime') || '';
+              const timeEl = a.querySelector('time');
+              const dt = timeEl?.getAttribute('datetime') || '';
+              const relTime = (timeEl?.textContent || link?.textContent || '').trim();
               const av = findAvatar(a);
               const imgs = Array.from(a.querySelectorAll('[data-testid="tweetPhoto"] img, img[src*="pbs.twimg.com/media"]'))
                 .map(i => i.src).filter(Boolean);
               if (!text && imgs.length === 0) continue;
-              const item = { id, handle, name, text, dt, av, imgs };
-              if (sawFocal) replies.push(item); else parents.push(item);
+              const replyCount = readActionCount(a, ['reply'], /reply|replies/i);
+              const repostCount = readActionCount(a, ['retweet', 'unretweet'], /repost|retweet/i);
+              const likeCount = readActionCount(a, ['like', 'unlike'], /like/i);
+              const liked = !!a.querySelector('[data-testid="unlike"]');
+              let replyParentID = '';
+              if (sawFocal && prevReplyID) {
+                const fullTextLower = (a.innerText || '').toLowerCase();
+                if (prevHadLine || (prevReplyHandle && fullTextLower.includes('replying to @' + prevReplyHandle.toLowerCase()))) {
+                  replyParentID = prevReplyID;
+                }
+              }
+              const lineBelow = hasLineBelow(a);
+              const item = { id, handle, name, text, dt, relTime, av, imgs, replyCount, repostCount, likeCount, liked, replyParentID };
+              if (sawFocal) {
+                replies.push(item);
+                prevReplyID = id;
+                prevReplyHandle = handle;
+                prevHadLine = lineBelow;
+              } else {
+                parents.push(item);
+              }
             } catch (e) {}
           }
           return JSON.stringify({ parents, replies });
@@ -631,13 +741,24 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 let imgs = ((item["imgs"] as? [String]) ?? []).compactMap(URL.init(string:))
                 guard !text.isEmpty || !imgs.isEmpty else { return nil }
                 let dtStr = (item["dt"] as? String) ?? ""
-                let date = dtStr.isEmpty ? Date() : BlueskyClient.parseDate(dtStr)
+                let relStr = (item["relTime"] as? String) ?? ""
+                let date = Self.parseDOMDate(dtStr, relative: relStr)
                 let avStr = (item["av"] as? String)?.replacingOccurrences(of: "_normal.", with: "_bigger.")
                 let avURL = avStr.flatMap { $0.isEmpty ? nil : URL(string: $0) }
+                let replyCount = (item["replyCount"] as? Int) ?? 0
+                let repostCount = (item["repostCount"] as? Int) ?? 0
+                let likeCount = (item["likeCount"] as? Int) ?? 0
+                let liked = (item["liked"] as? Bool) ?? false
+                let parentID = (item["replyParentID"] as? String).flatMap { $0.isEmpty ? nil : $0 }
                 return Post(
                     id: id, network: .x, authorHandle: handle, authorName: name,
-                    avatarURL: avURL, text: text, createdAt: date, images: imgs,
-                    url: URL(string: "https://x.com/\(handle)/status/\(id)")
+                    avatarURL: avURL, text: text, createdAt: date,
+                    replyCount: replyCount, repostCount: repostCount, likeCount: likeCount,
+                    images: imgs,
+                    url: URL(string: "https://x.com/\(handle)/status/\(id)"),
+                    liked: liked,
+                    isReply: true,
+                    replyParentID: parentID
                 )
             }
         }
