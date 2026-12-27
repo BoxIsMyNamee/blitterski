@@ -27,7 +27,13 @@ extension View {
 @MainActor
 final class Nav: ObservableObject {
     @Published var tab = 0
-    @Published var feed = ""
+    @Published var feed: String = UserDefaults.standard.string(forKey: "nav.lastFeed") ?? "" {
+        didSet {
+            if !feed.isEmpty {
+                UserDefaults.standard.set(feed, forKey: "nav.lastFeed")
+            }
+        }
+    }
     @Published var showCompose = false
     @Published var quotingPost: Post? = nil
     @Published var hideBars = false

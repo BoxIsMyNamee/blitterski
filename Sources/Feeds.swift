@@ -230,8 +230,8 @@ final class FeedStore: ObservableObject {
         let job = Task { @MainActor in
             // Show the last session's posts immediately while the network catches up.
             if state(for: feed).posts.isEmpty, let cached = Self.readCache(feed) {
-                update(feed) { $0.posts = cached }
-                registerQuotes(cached)
+                update(feed) { $0.posts = cached.posts }
+                registerQuotes(cached.posts)
             }
             update(feed) { $0.loading = true; $0.error = nil }
             var attempt = 0
@@ -248,7 +248,8 @@ final class FeedStore: ObservableObject {
                         $0.lastRefresh = Date()
                         $0.loading = false
                     }
-                    Self.writeCache(feed, posts)
+                    saveScrollPosition(feedID: feed.id, postID: nil)
+                    Self.writeCache(feed, posts: posts, cursor: r.cursor)
                     registerQuotes(posts)
                     break
                 } catch is CancellationError {
@@ -264,6 +265,42 @@ final class FeedStore: ObservableObject {
             }
         }
         await job.value
+    }
+
+    /// Restores the last cached feed (posts + pagination cursor) on cold launch so the user
+    /// resumes right where they left off without wiping their scroll position.
+    @discardableResult
+    func restoreCachedFeed(_ feed: FeedDef) -> Bool {
+        let cur = state(for: feed)
+        if cur.loadedOnce && !cur.posts.isEmpty { return true }
+        guard let cached = Self.readCache(feed), !cached.posts.isEmpty else { return false }
+        let posts = Self.order(Self.unique(cached.posts), feed)
+        guard !posts.isEmpty else { return false }
+        update(feed) {
+            $0.posts = posts
+            $0.bskyCursor = cached.bskyCursor
+            $0.canLoadMore = true
+            $0.retryAfter = .distantPast
+            $0.loadedOnce = true
+            $0.lastRefresh = cached.savedAt
+            $0.loading = false
+            $0.error = nil
+        }
+        registerQuotes(posts)
+        return true
+    }
+
+    func savedScrollPosition(for feedID: String) -> String? {
+        UserDefaults.standard.string(forKey: "feed.scrollPos.\(feedID)")
+    }
+
+    func saveScrollPosition(feedID: String, postID: String?) {
+        let key = "feed.scrollPos.\(feedID)"
+        if let postID, !postID.isEmpty {
+            UserDefaults.standard.set(postID, forKey: key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
     }
 
     /// Quoted posts become real, openable posts (kept in their own hidden list so likes and replies work on them).
@@ -284,7 +321,13 @@ final class FeedStore: ObservableObject {
         states["quoted"] = st
     }
 
-    // MARK: Disk cache (last refresh per feed)
+    // MARK: Disk cache (last session per feed)
+
+    private struct FeedCache: Codable {
+        let posts: [Post]
+        let bskyCursor: String?
+        let savedAt: Date
+    }
 
     private static func cacheURL(_ feed: FeedDef) -> URL? {
         guard let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
@@ -292,15 +335,21 @@ final class FeedStore: ObservableObject {
         return dir.appendingPathComponent("feed-\(safe).json")
     }
 
-    private static func readCache(_ feed: FeedDef) -> [Post]? {
-        guard let u = cacheURL(feed), let d = try? Data(contentsOf: u),
-              let posts = try? JSONDecoder().decode([Post].self, from: d), !posts.isEmpty else { return nil }
-        return posts
+    private static func readCache(_ feed: FeedDef) -> FeedCache? {
+        guard let u = cacheURL(feed), let d = try? Data(contentsOf: u) else { return nil }
+        if let cache = try? JSONDecoder().decode(FeedCache.self, from: d), !cache.posts.isEmpty {
+            return cache
+        }
+        // Backward compatibility with older [Post]-only cache files.
+        if let posts = try? JSONDecoder().decode([Post].self, from: d), !posts.isEmpty {
+            return FeedCache(posts: posts, bskyCursor: nil, savedAt: Date())
+        }
+        return nil
     }
 
-    private static func writeCache(_ feed: FeedDef, _ posts: [Post]) {
+    private static func writeCache(_ feed: FeedDef, posts: [Post], cursor: String?) {
         guard let u = cacheURL(feed) else { return }
-        let snapshot = Array(posts.prefix(60))
+        let snapshot = FeedCache(posts: Array(posts.prefix(200)), bskyCursor: cursor, savedAt: Date())
         Task.detached(priority: .utility) {
             guard let d = try? JSONEncoder().encode(snapshot) else { return }
             try? d.write(to: u, options: .atomic)
@@ -313,11 +362,15 @@ final class FeedStore: ObservableObject {
         update(feed) { $0.loading = true }
         do {
             let r = try await fetchPage(feed, more: true, cursor: s.bskyCursor)
+            var updatedPosts: [Post] = []
+            var updatedCursor: String? = r.cursor
             update(feed) { st in
                 let known = Set(st.posts.map(\.id))
                 let fresh = r.posts.filter { !known.contains($0.id) }
                 st.posts = Self.order(Self.unique(st.posts + fresh), feed)
                 st.bskyCursor = r.cursor
+                updatedPosts = st.posts
+                updatedCursor = st.bskyCursor
                 if fresh.isEmpty {
                     if feed.kind == .combined {
                         // Avoid tight-looping if one side of Combined temporarily returned 0 new posts.
@@ -330,6 +383,9 @@ final class FeedStore: ObservableObject {
                     }
                 }
                 st.loading = false
+            }
+            if !updatedPosts.isEmpty {
+                Self.writeCache(feed, posts: updatedPosts, cursor: updatedCursor)
             }
             registerQuotes(r.posts)
         } catch {

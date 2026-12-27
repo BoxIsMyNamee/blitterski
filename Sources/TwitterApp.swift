@@ -87,9 +87,9 @@ struct RootView: View {
 
     private var isBootReady: Bool {
         guard store.bootstrapped else { return false }
-        guard let first = config.shown.first else { return true }
+        guard let active = config.shown.first(where: { $0.id == nav.feed }) ?? config.shown.first else { return true }
         if !store.xConnected && store.bskyHandle == nil { return true }
-        let st = store.state(for: first)
+        let st = store.state(for: active)
         return st.loadedOnce && !st.loading
     }
 
@@ -367,6 +367,8 @@ struct FeedPage: View {
     @EnvironmentObject var store: FeedStore
     @EnvironmentObject var theme: Theme
     @EnvironmentObject var nav: Nav
+    @State private var visibleIDs: Set<String> = []
+    @State private var didRestoreScroll = false
 
     var body: some View {
         let state = store.state(for: feed)
@@ -411,6 +413,7 @@ struct FeedPage: View {
                         let connectsAbove = idx > 0 && Self.isConnectedReply(parent: posts[idx - 1], child: p)
                         let connectsBelow = idx + 1 < posts.count && Self.isConnectedReply(parent: p, child: posts[idx + 1])
                         row(p, lastID: lastID, threadAbove: connectsAbove, threadBelow: connectsBelow)
+                            .id(p.id)
                     }
                     if state.loading && !state.posts.isEmpty {
                         ProgressView().frame(maxWidth: .infinity).padding()
@@ -420,26 +423,72 @@ struct FeedPage: View {
             }
             .onChange(of: nav.scrollToTop) { _ in
                 if isActive && nav.tab == 0 {
+                    store.saveScrollPosition(feedID: feed.id, postID: nil)
                     withAnimation { proxy.scrollTo("feed-top", anchor: .top) }
                 }
             }
+            .refreshable {
+                visibleIDs.removeAll()
+                store.saveScrollPosition(feedID: feed.id, postID: nil)
+                await store.refresh(feed)
+            }
+            .task(id: isActive) {
+                guard isActive else { return }
+                let st = store.state(for: feed)
+                if !st.loadedOnce {
+                    if store.restoreCachedFeed(feed) {
+                        await restoreScrollPosition(using: proxy)
+                    } else {
+                        didRestoreScroll = true
+                        await store.refresh(feed)
+                    }
+                } else if !didRestoreScroll {
+                    await restoreScrollPosition(using: proxy)
+                }
+                prefetchSubtitlesAhead(from: 0, in: store.state(for: feed).posts)
+            }
         }
-        .refreshable { await store.refresh(feed) }
         .task(id: state.posts.count) {
-            // Warm the cache so images and avatars are already there when rows scroll in.
-            let urls = state.posts.prefix(60).flatMap { p in
+            // Warm the cache around the restored scroll position (or top) so images are ready immediately.
+            let posts = state.posts
+            let startIdx: Int
+            if let savedID = store.savedScrollPosition(for: feed.id),
+               let idx = posts.firstIndex(where: { $0.id == savedID }) {
+                startIdx = max(0, idx - 5)
+            } else {
+                startIdx = 0
+            }
+            let slice = posts.dropFirst(startIdx).prefix(60)
+            let urls = slice.flatMap { p in
                 [p.avatarURL].compactMap { $0 } + p.images + p.videos.compactMap(\.poster)
             }
             await ImageLoader.shared.prefetch(urls)
             if isActive {
-                prefetchSubtitlesAhead(from: 0, in: state.posts)
+                prefetchSubtitlesAhead(from: startIdx, in: posts)
             }
         }
-        .task(id: isActive) {
-            if isActive && !store.state(for: feed).loadedOnce { await store.refresh(feed) }
-            if isActive {
-                prefetchSubtitlesAhead(from: 0, in: store.state(for: feed).posts)
-            }
+    }
+
+    private func restoreScrollPosition(using proxy: ScrollViewProxy) async {
+        let savedID = store.savedScrollPosition(for: feed.id)
+        let posts = store.state(for: feed).posts
+        guard let savedID, posts.contains(where: { $0.id == savedID }) else {
+            didRestoreScroll = true
+            return
+        }
+        // Let LazyVStack mount its first pass, jump to the saved post, then refine once after layout settles.
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        proxy.scrollTo(savedID, anchor: .top)
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        proxy.scrollTo(savedID, anchor: .top)
+        didRestoreScroll = true
+    }
+
+    private func updateTopVisiblePost() {
+        guard isActive, didRestoreScroll, !visibleIDs.isEmpty else { return }
+        let posts = store.state(for: feed).posts
+        if let top = posts.first(where: { visibleIDs.contains($0.id) }) {
+            store.saveScrollPosition(feedID: feed.id, postID: top.id)
         }
     }
 
@@ -483,6 +532,8 @@ struct FeedPage: View {
             }
         }
         .onAppear {
+            visibleIDs.insert(p.id)
+            updateTopVisiblePost()
             if isActive && VideoPrefs.shared.captionsEnabled && Translator.shared.hasGeminiKey {
                 let posts = store.state(for: feed).posts
                 if let idx = posts.firstIndex(where: { $0.id == p.id }) {
@@ -490,6 +541,10 @@ struct FeedPage: View {
                 }
             }
             if p.id == lastID { Task { await store.loadMore(feed) } }
+        }
+        .onDisappear {
+            visibleIDs.remove(p.id)
+            updateTopVisiblePost()
         }
     }
 
