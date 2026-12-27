@@ -7,22 +7,22 @@
       "name": "Blitterski",
       "bundleIdentifier": "com.boxismynamee.twitterclient",
       "developerName": "BoxIsMyNamee",
-      "version": "1.0.102",
-      "versionDate": "2026-12-27T19:42:00Z",
+      "version": "1.0.103",
+      "versionDate": "2026-12-27T22:33:16Z",
       "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
       "localizedDescription": "Personal Twitter & Bluesky timeline client.",
       "iconURL": "https://raw.githubusercontent.com/BoxIsMyNamee/blitterski/main/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
-      "size": 2552559,
+      "size": 2564441,
       "subtitle": "Twitter & Bluesky client",
-      "versionDescription": "Keep background music and PiP playing unless a video is explicitly unmuted",
+      "versionDescription": "Remember feed tab and scroll position across app close and reopen",
       "versions": [
         {
-          "version": "1.0.102",
-          "buildVersion": "102",
-          "date": "2026-12-27T19:42:00Z",
-          "localizedDescription": "Keep background music and PiP playing unless a video is explicitly unmuted",
+          "version": "1.0.103",
+          "buildVersion": "103",
+          "date": "2026-12-27T22:33:16Z",
+          "localizedDescription": "Remember feed tab and scroll position across app close and reopen",
           "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
-          "size": 2552559,
+          "size": 2564441,
           "minOSVersion": "16.0"
         }
       ]
