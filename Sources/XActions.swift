@@ -24,6 +24,7 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         let conf = WKWebViewConfiguration()
         conf.userContentController.addUserScript(
             WKUserScript(source: Self.detailHook, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        conf.mediaTypesRequiringUserActionForPlayback = .all
         webView = WKWebView(frame: CGRect(x: -2000, y: 0, width: 1000, height: 1200), configuration: conf)
         webView.customUserAgent = xUserAgent
         webView.alpha = 0.01

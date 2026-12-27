@@ -11,7 +11,7 @@ final class VideoPrefs: ObservableObject {
     @Published var muted: Bool {
         didSet {
             UserDefaults.standard.set(muted, forKey: "video.muted")
-            applySession()
+            applySession(forPiP: false, unmuted: !muted)
         }
     }
 
@@ -32,6 +32,7 @@ final class VideoPrefs: ObservableObject {
     }
 
     private var lastNonZeroVolume: Float
+    private var hasExclusiveAudio = false
 
     var speakerIcon: String {
         speakerIcon(forMuted: muted)
@@ -52,7 +53,8 @@ final class VideoPrefs: ObservableObject {
         self.volume = min(max(savedVol, 0), 1)
         self.lastNonZeroVolume = min(max(savedLast, 0.1), 1)
         self.captionsEnabled = UserDefaults.standard.object(forKey: "video.captions") as? Bool ?? false
-        applySession()
+        // Always start in mix-with-others ambient mode so launching the app never pauses background music.
+        applySession(forPiP: false, unmuted: false)
     }
 
     func setVolume(_ v: Float) {
@@ -76,12 +78,25 @@ final class VideoPrefs: ObservableObject {
         }
     }
 
-    func applySession(forPiP: Bool = false, forcePlayback: Bool = false) {
+    func applySession(forPiP: Bool = false, unmuted: Bool = false) {
         let s = AVAudioSession.sharedInstance()
-        if forPiP || forcePlayback || !muted {
+        if unmuted {
             try? s.setCategory(.playback, mode: .moviePlayback, options: [])
             try? s.setActive(true)
+            hasExclusiveAudio = true
+        } else if forPiP {
+            if hasExclusiveAudio {
+                try? s.setActive(false, options: [.notifyOthersOnDeactivation])
+                hasExclusiveAudio = false
+            }
+            // .playback + .mixWithOthers allows PiP without pausing background music.
+            try? s.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+            try? s.setActive(true)
         } else {
+            if hasExclusiveAudio {
+                try? s.setActive(false, options: [.notifyOthersOnDeactivation])
+                hasExclusiveAudio = false
+            }
             try? s.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
         }
     }
@@ -402,7 +417,7 @@ final class VideoPlayerModel: ObservableObject {
         if VideoPrefs.shared.volume <= 0.01 {
             VideoPrefs.shared.volume = 0.5
         }
-        VideoPrefs.shared.applySession(forcePlayback: true)
+        VideoPrefs.shared.applySession(forPiP: isPiPActive, unmuted: true)
         player.isMuted = false
         player.volume = VideoPrefs.shared.volume
     }
@@ -412,16 +427,16 @@ final class VideoPlayerModel: ObservableObject {
         locallyUnmuted = false
         player.isMuted = VideoPrefs.shared.muted
         if VideoPrefs.shared.muted {
-            VideoPrefs.shared.applySession()
+            VideoPrefs.shared.applySession(forPiP: isPiPActive, unmuted: false)
         }
     }
 
     private func startPlayback() {
         guard !userPaused, !pausedForBackground else { return }
         let muted = effectiveMuted
-        // Re-apply audio session so hidden WKWebViews can't silence unmuted videos after launch.
+        // Only claim exclusive audio focus when actually unmuted; muted videos mix with background music.
         if !muted {
-            VideoPrefs.shared.applySession(forcePlayback: true)
+            VideoPrefs.shared.applySession(forPiP: isPiPActive, unmuted: true)
         }
         player.isMuted = muted
         player.volume = VideoPrefs.shared.volume
@@ -624,7 +639,7 @@ final class VideoPlayerModel: ObservableObject {
         if ctrl.isPictureInPictureActive {
             ctrl.stopPictureInPicture()
         } else {
-            VideoPrefs.shared.applySession(forPiP: true)
+            VideoPrefs.shared.applySession(forPiP: true, unmuted: !effectiveMuted)
             ctrl.startPictureInPicture()
         }
     }
@@ -1381,14 +1396,13 @@ struct VideoViewer: View {
             if VideoCoordinator.shared.inAppPiP?.video.url == video.url {
                 VideoCoordinator.shared.inAppPiP = nil
             }
-            if !video.gif && model.effectiveMuted {
+            if !video.gif && model.effectiveMuted && !AVAudioSession.sharedInstance().isOtherAudioPlaying {
                 model.unmuteLocally()
             }
             model.player.preventsDisplaySleepDuringVideoPlayback = true
-            // iOS requires the .playback audio session to be active before swiping home
-            // in order for automatic Picture-in-Picture to engage.
+            // iOS requires the .playback audio session for auto-PiP; mix with others while muted so music stays playing.
             if !video.gif && model.canPiP {
-                VideoPrefs.shared.applySession(forPiP: true)
+                VideoPrefs.shared.applySession(forPiP: true, unmuted: !model.effectiveMuted)
             }
             model.claimPlayback(owner: viewerOwnerID)
             if prefs.captionsEnabled && !video.gif && Translator.shared.hasGeminiKey {
@@ -1978,7 +1992,7 @@ private struct InAppPiPCard: View {
                 }
         )
         .onAppear {
-            if model.canPiP { VideoPrefs.shared.applySession(forPiP: true) }
+            if model.canPiP { VideoPrefs.shared.applySession(forPiP: true, unmuted: !model.effectiveMuted) }
             model.claimPlayback(owner: pipOwnerID)
         }
         .onDisappear {

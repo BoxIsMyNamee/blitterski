@@ -85,6 +85,7 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         ucc.addUserScript(WKUserScript(source: XWebSource.hook,
                                        injectionTime: .atDocumentStart, forMainFrameOnly: true))
         cfg.userContentController = ucc
+        cfg.mediaTypesRequiringUserActionForPlayback = .all
         webView = WKWebView(frame: CGRect(x: -2000, y: 0, width: 1000, height: 1200), configuration: cfg)
         webView.customUserAgent = xUserAgent
         webView.alpha = 0.01
