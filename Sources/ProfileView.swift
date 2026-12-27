@@ -2,9 +2,19 @@ import SwiftUI
 
 private enum ProfileTab: String, CaseIterable, Identifiable {
     case posts = "Posts"
+    case popular = "Popular"
     case replies = "Replies"
-    case media = "Media"
+    case photos = "Photos"
+    case videos = "Videos"
+    case likes = "Likes"
     var id: String { rawValue }
+
+    static func tabs(for network: Network) -> [ProfileTab] {
+        switch network {
+        case .bluesky: return [.posts, .popular, .replies, .photos, .videos, .likes]
+        case .x: return [.posts, .popular, .replies, .photos, .videos]
+        }
+    }
 }
 
 /// Dedicated Profile tab showing the user's personal Bluesky profile (never Twitter).
@@ -97,7 +107,7 @@ struct MyProfileView: View {
 
 /// Full-featured profile screen for a Twitter or Bluesky account:
 /// edge-to-edge tappable banner, overlapping ringed tappable PFP (both expand in-place to full-res),
-/// bio with links, follower/following/post stats, and Posts / Replies / Media tabs.
+/// bio with links, follower/following/post stats, and Posts / Popular / Replies / Photos / Videos (/ Likes on Bluesky) tabs.
 struct ProfileView: View {
     let initialProfile: UserProfile
     @EnvironmentObject var store: FeedStore
@@ -109,85 +119,45 @@ struct ProfileView: View {
     var body: some View {
         let profile = store.resolvedProfile(initialProfile)
         let state = store.profileState(for: initialProfile)
-        let filtered = filteredPosts(from: state.posts)
+        let likesState = store.profileLikesState(for: initialProfile)
+        let isLikes = selectedTab == .likes && profile.network == .bluesky
+        let activeState = isLikes ? likesState : state
+        let displayed = isLikes ? likesState.posts : filteredPosts(from: state.posts)
 
         ScrollView(showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: 0) {
                 header(profile)
-                tabBar
+                tabBar(for: profile.network)
                 Divider()
-
-                if state.loading && state.posts.isEmpty {
-                    VStack(spacing: 10) {
-                        ProgressView()
-                        Text("Loading posts…")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 48)
-                    .transition(.opacity)
-                } else if let err = state.error, state.posts.isEmpty {
-                    VStack(spacing: 10) {
-                        Text(err)
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                            .multilineTextAlignment(.center)
-                        Button("Try again") { Task { await store.loadProfile(initialProfile) } }
-                            .buttonStyle(.bordered)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(28)
-                    .transition(.opacity)
-                } else if state.loadedOnce && filtered.isEmpty {
-                    VStack(spacing: 6) {
-                        Text(emptyMessage)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        Button("Refresh") { Task { await store.loadProfile(initialProfile) } }
-                            .font(.footnote)
-                            .foregroundStyle(theme.accent)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 36)
-                    .transition(.opacity)
-                } else if selectedTab == .media {
-                    mediaGrid(filtered)
-                        .transition(.opacity)
-                } else {
-                    let lastID = filtered.last?.id
-                    ForEach(filtered) { p in
-                        SwipeRow(liked: p.liked,
-                                 onLike: { Task { await store.toggleLike(p) } }) {
-                            PostRow(post: p,
-                                    onOpen: { openPost(PostRoute(postID: p.id, focusReply: false)) },
-                                    onReply: { openPost(PostRoute(postID: p.id, focusReply: true)) })
-                                .padding(EdgeInsets(top: 12, leading: 14, bottom: 10, trailing: 14))
-                        }
-                        .onAppear {
-                            if p.id == lastID {
-                                Task { await store.loadMoreProfile(initialProfile) }
-                            }
-                        }
-                        Divider()
-                    }
-                    .transition(.opacity)
-                    if state.loading && !filtered.isEmpty {
-                        ProgressView().frame(maxWidth: .infinity).padding()
-                    }
-                }
+                tabContent(activeState: activeState, posts: displayed, isLikes: isLikes)
             }
-            .animation(.easeOut(duration: 0.2), value: state.loading)
+            .animation(.easeOut(duration: 0.2), value: activeState.loading)
             .animation(.easeOut(duration: 0.2), value: selectedTab)
-            .animation(.easeOut(duration: 0.2), value: filtered.count)
+            .animation(.easeOut(duration: 0.2), value: displayed.count)
         }
         .environment(\.mediaActive, isVisible)
         .onAppear { isVisible = true }
         .onDisappear { isVisible = false }
         .navigationTitle(profile.name)
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable { await store.loadProfile(initialProfile) }
-        .task(id: initialProfile.id) { await store.loadProfile(initialProfile) }
+        .refreshable {
+            if selectedTab == .likes && profile.network == .bluesky {
+                await store.loadProfileLikes(initialProfile)
+            } else {
+                await store.loadProfile(initialProfile)
+            }
+        }
+        .task(id: initialProfile.id) {
+            await store.loadProfile(initialProfile)
+        }
+        .task(id: selectedTab) {
+            if selectedTab == .likes && initialProfile.network == .bluesky {
+                let st = store.profileLikesState(for: initialProfile)
+                if !st.loadedOnce && !st.loading {
+                    await store.loadProfileLikes(initialProfile)
+                }
+            }
+        }
         .task(id: state.posts.count) {
             let urls = [profile.avatarURL, profile.fullResAvatarURL, profile.bannerURL, profile.fullResBannerURL].compactMap { $0 }
                 + state.posts.prefix(40).flatMap { p in
@@ -195,6 +165,121 @@ struct ProfileView: View {
                 }
             await ImageLoader.shared.prefetch(urls)
         }
+        .task(id: likesState.posts.count) {
+            guard initialProfile.network == .bluesky, !likesState.posts.isEmpty else { return }
+            let urls = likesState.posts.prefix(30).flatMap { p in
+                [p.avatarURL].compactMap { $0 } + p.images + p.videos.compactMap(\.poster)
+            }
+            await ImageLoader.shared.prefetch(urls)
+        }
+    }
+
+    @ViewBuilder
+    private func tabContent(activeState: FeedStore.State, posts: [Post], isLikes: Bool) -> some View {
+        let onRefresh: () -> Void = {
+            Task {
+                if isLikes {
+                    await store.loadProfileLikes(initialProfile)
+                } else {
+                    await store.loadProfile(initialProfile)
+                }
+            }
+        }
+        let onLoadMore: () -> Void = {
+            Task {
+                if isLikes {
+                    await store.loadMoreProfileLikes(initialProfile)
+                } else {
+                    await store.loadMoreProfile(initialProfile)
+                }
+            }
+        }
+
+        if activeState.loading && activeState.posts.isEmpty {
+            if selectedTab == .photos {
+                ProfilePhotoSkeletonGrid()
+                    .transition(.opacity)
+            } else {
+                ProfileSkeletonList()
+                    .transition(.opacity)
+            }
+        } else if let err = activeState.error, activeState.posts.isEmpty {
+            errorView(message: err, onRetry: onRefresh)
+                .transition(.opacity)
+        } else if activeState.loadedOnce && posts.isEmpty {
+            emptyView(message: emptyMessage, onRefresh: onRefresh)
+                .transition(.opacity)
+        } else if selectedTab == .photos {
+            photosGrid(posts, loading: activeState.loading, canLoadMore: activeState.canLoadMore, onLoadMore: onLoadMore)
+                .transition(.opacity)
+        } else if selectedTab == .videos {
+            videosList(posts, loading: activeState.loading, canLoadMore: activeState.canLoadMore, onLoadMore: onLoadMore)
+                .transition(.opacity)
+        } else {
+            postList(posts, loading: activeState.loading, canLoadMore: activeState.canLoadMore, onLoadMore: onLoadMore)
+                .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder
+    private func postList(_ posts: [Post], loading: Bool, canLoadMore: Bool, onLoadMore: @escaping () -> Void) -> some View {
+        let lastID = posts.last?.id
+        let prefetchID = posts.count >= 4 ? posts[posts.count - 3].id : lastID
+        ForEach(posts) { p in
+            SwipeRow(liked: p.liked,
+                     onLike: { Task { await store.toggleLike(p) } }) {
+                PostRow(post: p,
+                        onOpen: { openPost(PostRoute(postID: p.id, focusReply: false)) },
+                        onReply: { openPost(PostRoute(postID: p.id, focusReply: true)) })
+                    .padding(EdgeInsets(top: 12, leading: 14, bottom: 10, trailing: 14))
+            }
+            .onAppear {
+                if p.id == prefetchID || p.id == lastID {
+                    onLoadMore()
+                }
+            }
+            Divider()
+        }
+        loadMoreFooter(loading: loading, hasItems: !posts.isEmpty, canLoadMore: canLoadMore, onLoadMore: onLoadMore)
+    }
+
+    @ViewBuilder
+    private func loadMoreFooter(loading: Bool, hasItems: Bool, canLoadMore: Bool, onLoadMore: @escaping () -> Void) -> some View {
+        if loading && hasItems {
+            ProgressView()
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+        } else if canLoadMore && hasItems {
+            Color.clear
+                .frame(height: 1)
+                .onAppear { onLoadMore() }
+        }
+    }
+
+    private func errorView(message: String, onRetry: @escaping () -> Void) -> some View {
+        VStack(spacing: 10) {
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(.red)
+                .multilineTextAlignment(.center)
+            Button("Try again", action: onRetry)
+                .buttonStyle(.bordered)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(28)
+    }
+
+    private func emptyView(message: String, onRefresh: @escaping () -> Void) -> some View {
+        VStack(spacing: 6) {
+            Text(message)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+            Button("Refresh", action: onRefresh)
+                .font(.footnote)
+                .foregroundStyle(theme.accent)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 36)
     }
 
     private func filteredPosts(from posts: [Post]) -> [Post] {
@@ -202,18 +287,33 @@ struct ProfileView: View {
         case .posts:
             let nonReplies = posts.filter { !$0.isReply }
             return nonReplies.isEmpty ? posts : nonReplies
+        case .popular:
+            let own = posts.filter { $0.repostedBy == nil }
+            let base = own.isEmpty ? posts : own
+            return base.sorted { a, b in
+                if a.likeCount != b.likeCount { return a.likeCount > b.likeCount }
+                if a.repostCount != b.repostCount { return a.repostCount > b.repostCount }
+                return a.createdAt > b.createdAt
+            }
         case .replies:
             return posts
-        case .media:
-            return posts.filter { !$0.images.isEmpty || !$0.videos.isEmpty }
+        case .photos:
+            return posts.filter { !$0.images.isEmpty }
+        case .videos:
+            return posts.filter { !$0.videos.isEmpty }
+        case .likes:
+            return posts
         }
     }
 
     private var emptyMessage: String {
         switch selectedTab {
         case .posts: return "No posts to show"
+        case .popular: return "No popular posts yet"
         case .replies: return "No replies to show"
-        case .media: return "No media posts yet"
+        case .photos: return "No photos yet"
+        case .videos: return "No videos yet"
+        case .likes: return "No liked posts yet"
         }
     }
 
@@ -401,78 +501,123 @@ struct ProfileView: View {
         }
     }
 
-    private var tabBar: some View {
-        HStack(spacing: 0) {
-            ForEach(ProfileTab.allCases) { tab in
-                let active = selectedTab == tab
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) { selectedTab = tab }
-                } label: {
-                    VStack(spacing: 8) {
-                        Text(tab.rawValue)
-                            .font(.subheadline.weight(active ? .semibold : .regular))
-                            .foregroundStyle(active ? .primary : .secondary)
-                        Capsule()
-                            .fill(active ? theme.accent : Color.clear)
-                            .frame(height: 2.5)
-                            .padding(.horizontal, 18)
+    private func tabBar(for network: Network) -> some View {
+        let tabs = ProfileTab.tabs(for: network)
+        return ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(tabs) { tab in
+                        tabButton(tab)
+                            .id(tab)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 6)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 8)
+            }
+            .onChange(of: selectedTab) { tab in
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    proxy.scrollTo(tab, anchor: .center)
+                }
             }
         }
     }
 
-    private func mediaGrid(_ posts: [Post]) -> some View {
+    private func tabButton(_ tab: ProfileTab) -> some View {
+        let active = selectedTab == tab
+        return Button {
+            withAnimation(.easeInOut(duration: 0.18)) { selectedTab = tab }
+        } label: {
+            VStack(spacing: 8) {
+                Text(tab.rawValue)
+                    .font(.subheadline.weight(active ? .semibold : .regular))
+                    .foregroundStyle(active ? .primary : .secondary)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 12)
+                Capsule()
+                    .fill(active ? theme.accent : Color.clear)
+                    .frame(height: 2.5)
+                    .padding(.horizontal, 8)
+            }
+            .padding(.top, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func photosGrid(_ posts: [Post], loading: Bool, canLoadMore: Bool, onLoadMore: @escaping () -> Void) -> some View {
         let cols = [
             GridItem(.flexible(), spacing: 2),
             GridItem(.flexible(), spacing: 2),
             GridItem(.flexible(), spacing: 2),
         ]
-        return LazyVGrid(columns: cols, spacing: 2) {
+        let lastID = posts.last?.id
+        LazyVGrid(columns: cols, spacing: 2) {
             ForEach(posts) { post in
-                let thumbURL = post.images.first ?? post.videos.first?.poster
-                let isVideo = !post.videos.isEmpty
-                let extraCount = post.images.count > 1 ? post.images.count : 0
-                Button {
-                    openPost(PostRoute(postID: post.id, focusReply: false))
-                } label: {
-                    Color.secondary.opacity(0.15)
-                        .aspectRatio(1, contentMode: .fit)
-                        .overlay {
-                            if let thumbURL {
-                                CachedImage(url: thumbURL, fill: true)
-                            } else {
-                                Image(systemName: isVideo ? "video.fill" : "photo")
-                                    .foregroundStyle(.secondary)
-                            }
+                photoCell(post)
+                    .onAppear {
+                        if post.id == lastID {
+                            onLoadMore()
                         }
-                        .clipped()
-                        .overlay(alignment: .topTrailing) {
-                            if isVideo {
-                                Image(systemName: "play.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(.white)
-                                    .padding(5)
-                                    .background(Color.black.opacity(0.6), in: Circle())
-                                    .padding(6)
-                            } else if extraCount > 1 {
-                                Text("\(extraCount)")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 6).padding(.vertical, 2)
-                                    .background(Color.black.opacity(0.6), in: Capsule())
-                                    .padding(6)
-                            }
-                        }
-                }
-                .buttonStyle(.plain)
+                    }
             }
         }
         .padding(.top, 2)
+        loadMoreFooter(loading: loading, hasItems: !posts.isEmpty, canLoadMore: canLoadMore, onLoadMore: onLoadMore)
+    }
+
+    private func photoCell(_ post: Post) -> some View {
+        let thumbURL = post.images.first
+        let extraCount = post.images.count
+        return Button {
+            openPost(PostRoute(postID: post.id, focusReply: false))
+        } label: {
+            Color.secondary.opacity(0.15)
+                .aspectRatio(1, contentMode: .fit)
+                .overlay {
+                    if let thumbURL {
+                        CachedImage(url: thumbURL, fill: true)
+                    } else {
+                        Image(systemName: "photo")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .clipped()
+                .overlay(alignment: .topTrailing) {
+                    if extraCount > 1 {
+                        Text("\(extraCount)")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.6), in: Capsule())
+                            .padding(6)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func videosList(_ posts: [Post], loading: Bool, canLoadMore: Bool, onLoadMore: @escaping () -> Void) -> some View {
+        let lastID = posts.last?.id
+        let prefetchID = posts.count >= 4 ? posts[posts.count - 3].id : lastID
+        ForEach(posts) { post in
+            SwipeRow(liked: post.liked,
+                     onLike: { Task { await store.toggleLike(post) } }) {
+                ProfileVideoCard(
+                    post: post,
+                    onOpen: { openPost(PostRoute(postID: post.id, focusReply: false)) },
+                    onReply: { openPost(PostRoute(postID: post.id, focusReply: true)) }
+                )
+            }
+            .onAppear {
+                if post.id == prefetchID || post.id == lastID {
+                    onLoadMore()
+                }
+            }
+            Divider()
+        }
+        loadMoreFooter(loading: loading, hasItems: !posts.isEmpty, canLoadMore: canLoadMore, onLoadMore: onLoadMore)
     }
 
     private func profileWebURL(_ p: UserProfile) -> URL? {
@@ -487,6 +632,78 @@ struct ProfileView: View {
             Text(n == 0 ? "0" : compact(n)).fontWeight(.bold)
             Text(label).foregroundStyle(.secondary)
         }
+    }
+}
+
+private struct ProfileVideoCard: View {
+    let post: Post
+    let onOpen: () -> Void
+    let onReply: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Avatar(url: post.avatarURL, size: 32)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 4) {
+                        Text(post.authorName)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        Text("· \(shortAge(post.createdAt))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+                    Text("@\(post.authorHandle)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                NetworkBadge(network: post.network)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onOpen)
+
+            if !post.text.isEmpty {
+                RichText(text: post.text, network: post.network)
+                    .font(.subheadline)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: onOpen)
+            }
+
+            ForEach(post.videos) { video in
+                InlineVideo(video: video)
+            }
+
+            PostActions(post: post, onReply: onReply)
+                .padding(.top, 2)
+        }
+        .padding(EdgeInsets(top: 12, leading: 14, bottom: 10, trailing: 14))
+    }
+}
+
+private struct ProfilePhotoSkeletonGrid: View {
+    @State private var pulse = false
+    private let cols = [
+        GridItem(.flexible(), spacing: 2),
+        GridItem(.flexible(), spacing: 2),
+        GridItem(.flexible(), spacing: 2),
+    ]
+
+    var body: some View {
+        LazyVGrid(columns: cols, spacing: 2) {
+            ForEach(0..<9, id: \.self) { _ in
+                Color.secondary.opacity(0.16)
+                    .aspectRatio(1, contentMode: .fit)
+            }
+        }
+        .padding(.top, 2)
+        .opacity(pulse ? 0.45 : 0.95)
+        .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: pulse)
+        .onAppear { pulse = true }
     }
 }
 

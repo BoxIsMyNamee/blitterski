@@ -170,8 +170,16 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             }
             Task { @MainActor [weak self] in
                 var isReloading = initialReload
-                for i in 0..<5 {
-                    try? await Task.sleep(nanoseconds: 3_500_000_000)
+                let intervals: [UInt64] = [
+                    1_500_000_000, // 1.5s
+                    1_500_000_000, // 3.0s
+                    2_000_000_000, // 5.0s
+                    2_500_000_000, // 7.5s
+                    3_000_000_000, // 10.5s
+                    3_500_000_000  // 14.0s
+                ]
+                for (i, ns) in intervals.enumerated() {
+                    try? await Task.sleep(nanoseconds: ns)
                     guard let self, self.pendingToken == token, self.pending != nil else { return }
                     let path = self.webView.url?.path.lowercased() ?? ""
                     if path.contains("/login") || path.contains("/i/flow/login") {
@@ -187,7 +195,7 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                             // Tab click alone didn't trigger a fresh network fetch; reload x.com/home cleanly.
                             self.triedTab = false
                             self.webView.load(URLRequest(url: URL(string: "https://x.com/home")!))
-                        } else if !self.triedTab || i == 2 {
+                        } else if !self.triedTab || i == 2 || i == 3 {
                             self.triedTab = true
                             self.clickTab(self.wanted)
                         }
@@ -197,8 +205,8 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                           const retry = Array.from(document.querySelectorAll('[role="button"], button'))
                             .find(b => /retry|try again/i.test(b.innerText || ''));
                           if (retry) retry.click();
-                          window.scrollBy(0, -600);
-                          setTimeout(() => window.scrollTo(0, document.body.scrollHeight), 250);
+                          window.scrollBy(0, -450);
+                          setTimeout(() => window.scrollTo(0, document.body.scrollHeight), 150);
                         })();
                         """, completionHandler: nil)
                     } else if i == 2 {
@@ -208,8 +216,9 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                         self.webView.load(URLRequest(url: URL(string: "https://x.com/home")!))
                     }
 
-                    // DOM fallback at ~7s and ~14s if GraphQL didn't produce tweets — ONLY if the active tab matches `wanted`.
-                    if i == 2 || i == 4 {
+                    // DOM fallback at ~5s (for reloads), ~10.5s, and ~14s if GraphQL didn't produce tweets —
+                    // ONLY if the active tab matches `wanted`.
+                    if (isReloading && i == 2) || i == 4 || i == 5 {
                         let domPosts = await self.scrapeTimelineFromDOM(expectedTabLabel: self.wanted.tabLabel)
                         guard self.pendingToken == token, let p = self.pending else { return }
                         if !domPosts.isEmpty {
@@ -320,7 +329,8 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
           };
           const out = [];
           const seen = new Set();
-          const arts = document.querySelectorAll('article[data-testid="tweet"], article');
+          const root = document.querySelector('[data-testid="primaryColumn"]') || document.querySelector('main') || document;
+          const arts = root.querySelectorAll('article[data-testid="tweet"], article');
           for (const a of arts) {
             try {
               const badge = Array.from(a.querySelectorAll('span')).some(s => {
@@ -416,16 +426,19 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             });
             return btns.find(b => (b.innerText || '').trim().toLowerCase() === label);
           };
+          const attempt = () => {
+            const t = find();
+            if (!t) return false;
+            if (t.getAttribute('aria-selected') !== 'true') fire(t);
+            return true;
+          };
+          if (attempt()) return;
           let n = 0;
           const iv = setInterval(() => {
-            const t = find();
-            if (t) {
-              if (t.getAttribute('aria-selected') !== 'true') fire(t);
-              clearInterval(iv);
-            } else if (++n > 40) {
+            if (attempt() || ++n > 60) {
               clearInterval(iv);
             }
-          }, 250);
+          }, 120);
         })('\(op.tabLabel)');
         """
         webView.evaluateJavaScript(js, completionHandler: nil)

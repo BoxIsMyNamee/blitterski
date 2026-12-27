@@ -195,6 +195,44 @@ enum XTimelineParser {
         return (parents, replies)
     }
 
+    /// Extracts the focal tweet matching `focalID` from a TweetDetail or TweetResultByRestId GraphQL response.
+    static func parseFocalTweet(_ data: Data, focalID: String) -> Post? {
+        guard !focalID.isEmpty,
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+
+        // 1. Direct TweetResultByRestId shape
+        for path in [
+            ["data", "tweetResult", "result"],
+            ["data", "tweet_result", "result"],
+            ["data", "tweet_results", "result"]
+        ] {
+            if var r = dig(root, path) as? [String: Any] {
+                if let inner = r["tweet"] as? [String: Any] { r = inner }
+                if let p = post(from: r), p.id == focalID { return p }
+            }
+        }
+
+        // 2. TweetDetail instructions shape (`entryId == "tweet-\(focalID)"`)
+        let instructions = (dig(root, ["data", "threaded_conversation_with_injections_v2", "instructions"]) as? [[String: Any]])
+            ?? findInstructions(in: root)
+        for ins in instructions {
+            for e in (ins["entries"] as? [[String: Any]]) ?? [] {
+                let id = e["entryId"] as? String ?? ""
+                guard id == "tweet-\(focalID)",
+                      let content = e["content"] as? [String: Any],
+                      var r = dig(content, ["itemContent", "tweet_results", "result"]) as? [String: Any] else { continue }
+                if let inner = r["tweet"] as? [String: Any] { r = inner }
+                if let p = post(from: r) { return p }
+            }
+        }
+
+        // 3. Fallback recursive scan for the matching tweet id
+        var found: [Post] = []
+        var seen = Set<String>()
+        collectTweetsRecursively(in: root, into: &found, seen: &seen)
+        return found.first { $0.id == focalID }
+    }
+
     private static func hasPromotedMetadata(_ dict: [String: Any]) -> Bool {
         guard let val = dict["promotedMetadata"], !(val is NSNull) else { return false }
         if let d = val as? [String: Any], d.isEmpty { return false }
@@ -371,7 +409,9 @@ enum XTimelineParser {
                     best = u
                 }
             }
-            for (_, v) in dict {
+            for (k, v) in dict {
+                let lk = k.lowercased()
+                if lk == "viewer" || lk == "viewer_v2" || lk == "viewer_user" { continue }
                 scan(v, depth: depth + 1)
             }
         }
@@ -379,8 +419,21 @@ enum XTimelineParser {
         return best
     }
 
-    private static func findURLString(in obj: Any, containing needle: String, excluding: String? = nil, depth: Int = 0) -> String? {
-        guard depth < 6 else { return nil }
+    private static let nonAvatarSubtreeKeys: Set<String> = [
+        "timeline", "timeline_v2", "tweets", "tweet_results", "viewer", "viewer_v2",
+        "viewer_user", "affiliates_highlighted_label", "highlighted_label",
+        "user_results", "items", "entries", "instructions", "followers", "friends"
+    ]
+
+    private static func findURLString(
+        in obj: Any,
+        containing needle: String,
+        excluding: String? = nil,
+        ignoringKeys: Set<String> = [],
+        maxDepth: Int = 6,
+        depth: Int = 0
+    ) -> String? {
+        guard depth < maxDepth else { return nil }
         if let s = obj as? String {
             if s.hasPrefix("http"), s.contains(needle),
                excluding.map({ !s.contains($0) }) ?? true {
@@ -389,14 +442,15 @@ enum XTimelineParser {
             return nil
         }
         if let dict = obj as? [String: Any] {
-            for (_, v) in dict {
-                if let found = findURLString(in: v, containing: needle, excluding: excluding, depth: depth + 1) {
+            for (k, v) in dict {
+                if ignoringKeys.contains(k.lowercased()) { continue }
+                if let found = findURLString(in: v, containing: needle, excluding: excluding, ignoringKeys: ignoringKeys, maxDepth: maxDepth, depth: depth + 1) {
                     return found
                 }
             }
         } else if let arr = obj as? [Any] {
             for item in arr {
-                if let found = findURLString(in: item, containing: needle, excluding: excluding, depth: depth + 1) {
+                if let found = findURLString(in: item, containing: needle, excluding: excluding, ignoringKeys: ignoringKeys, maxDepth: maxDepth, depth: depth + 1) {
                     return found
                 }
             }
@@ -414,7 +468,13 @@ enum XTimelineParser {
             ?? (dig(u, ["core", "profile_image_url_https"]) as? String)
             ?? (dig(u, ["profile_image", "image_url"]) as? String)
             ?? (dig(u, ["profile_image", "url"]) as? String)
-            ?? findURLString(in: u, containing: "profile_images/", excluding: "profile_banners/")
+            ?? findURLString(
+                in: u,
+                containing: "profile_images/",
+                excluding: "profile_banners/",
+                ignoringKeys: nonAvatarSubtreeKeys,
+                maxDepth: 3
+            )
         return raw?.replacingOccurrences(of: "_normal.", with: "_\(size).")
     }
 

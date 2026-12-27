@@ -80,6 +80,7 @@ struct RootView: View {
     @EnvironmentObject var config: FeedConfig
     @EnvironmentObject var theme: Theme
     @ObservedObject private var browser = InAppBrowser.shared
+    @ObservedObject private var deepLink = DeepLinkRouter.shared
     @Environment(\.scenePhase) private var phase
     @State private var showBootSplash = true
     @State private var bootAppScale: CGFloat = 1.08
@@ -99,8 +100,16 @@ struct RootView: View {
             #endif
             .environmentObject(nav)
             .environment(\.openURL, OpenURLAction { url in
-                browser.open(url)
+                if deepLink.handle(url, store: store, nav: nav) {
+                    return .handled
+                }
+                return browser.open(url)
             })
+            .onOpenURL { url in
+                if !deepLink.handle(url, store: store, nav: nav) {
+                    store.toast = "Unsupported link"
+                }
+            }
             .onChange(of: phase) { p in
                 if p == .background {
                     LocalNotificationManager.shared.scheduleNextRefresh()
@@ -146,7 +155,16 @@ struct RootView: View {
             .overlay { InAppPiPOverlay() }
             .overlay { MediaOverlayHost() }
             .overlay(alignment: .top) {
-                if let t = store.toast {
+                if let msg = deepLink.loadingMessage {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(msg).font(.footnote)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .glass(in: RoundedRectangle(cornerRadius: 14))
+                    .padding(.top, 8).padding(.horizontal, 16)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                } else if let t = store.toast {
                     Text(t)
                         .font(.footnote)
                         .padding(.horizontal, 14).padding(.vertical, 10)
@@ -272,6 +290,7 @@ struct HomeView: View {
     @EnvironmentObject var config: FeedConfig
     @EnvironmentObject var theme: Theme
     @EnvironmentObject var nav: Nav
+    @ObservedObject private var deepLink = DeepLinkRouter.shared
     let openSettings: () -> Void
     @State private var path = NavigationPath()
 
@@ -304,8 +323,13 @@ struct HomeView: View {
         }
         .environment(\.openPost, { path.append($0) })
         .environment(\.openProfile, { path.append($0) })
-        .onAppear(perform: ensureSelection)
+        .onAppear {
+            ensureSelection()
+            consumePendingDeepLink()
+        }
         .onChange(of: config.shown) { _ in ensureSelection() }
+        .onChange(of: deepLink.pendingPost) { _ in consumePendingDeepLink() }
+        .onChange(of: deepLink.pendingProfile) { _ in consumePendingDeepLink() }
         .onChange(of: path.count) { count in if nav.tab == 0 { nav.hideBars = count > 0 } }
         .onChange(of: nav.tab) { t in if t == 0 { nav.hideBars = !path.isEmpty } }
         .onChange(of: nav.scrollToTop) { _ in
@@ -321,6 +345,16 @@ struct HomeView: View {
     private func ensureSelection() {
         if !config.shown.contains(where: { $0.id == nav.feed }) {
             nav.feed = config.shown.first?.id ?? ""
+        }
+    }
+
+    private func consumePendingDeepLink() {
+        if let post = deepLink.pendingPost {
+            deepLink.pendingPost = nil
+            path.append(post)
+        } else if let profile = deepLink.pendingProfile {
+            deepLink.pendingProfile = nil
+            path.append(profile)
         }
     }
 }

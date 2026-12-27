@@ -35,6 +35,11 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         NSPhotoLibraryAddUsageDescription: Save photos and videos from posts to your library.
         NSPhotoLibraryUsageDescription: Save photos and videos from posts to your library.
+        CFBundleURLTypes:
+          - CFBundleURLName: com.boxismynamee.twitterclient.deeplink
+            CFBundleURLSchemes:
+              - blitterski
+            CFBundleTypeRole: Editor
     settings:
       base:
         PRODUCT_NAME: Twitter
@@ -99,6 +104,11 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         NSPhotoLibraryAddUsageDescription: Save photos and videos from posts to your library.
         NSPhotoLibraryUsageDescription: Save photos and videos from posts to your library.
+        CFBundleURLTypes:
+          - CFBundleURLName: com.boxismynamee.twitterclient.deeplink
+            CFBundleURLSchemes:
+              - blitterski
+            CFBundleTypeRole: Editor
     settings:
       base:
         PRODUCT_NAME: Blitterski

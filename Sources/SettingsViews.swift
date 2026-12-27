@@ -101,6 +101,7 @@ struct SettingsView: View {
                         }
                     }
                 }
+                bookmarksSyncRow
                 NavigationLink {
                     LikeThresholdSettingsView()
                 } label: {
@@ -168,6 +169,13 @@ struct SettingsView: View {
                     }
                 }
             }
+            Section("Browser & Links") {
+                NavigationLink {
+                    OpenInBlitterskiSettingsView()
+                } label: {
+                    Label("Open links in Blitterski", systemImage: "arrow.up.forward.app")
+                }
+            }
             Section("Backup & Restore") {
                 NavigationLink {
                     BackupRestoreView()
@@ -184,6 +192,43 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("Settings")
+    }
+
+    private var bookmarksSyncRow: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Label("Bookmarks sync", systemImage: "arrow.triangle.2.circlepath")
+                if store.bskyHandle == nil {
+                    Text("Sign in to Bluesky to sync across devices")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if let err = store.bookmarksSyncError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                } else if let last = store.bookmarksLastSynced {
+                    Text("Synced via Bluesky · \(last.formatted(date: .omitted, time: .shortened))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Syncs automatically via your Bluesky account")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if store.bookmarksSyncing {
+                ProgressView().controlSize(.small)
+            } else {
+                Button("Sync now") {
+                    Task { await store.syncBookmarksNow() }
+                }
+                .buttonStyle(.borderless)
+                .font(.footnote.weight(.medium))
+                .disabled(store.bskyHandle == nil)
+            }
+        }
     }
 }
 
@@ -1168,3 +1213,141 @@ struct LikeThresholdSettingsView: View {
         }
     }
 }
+
+struct OpenInBlitterskiSettingsView: View {
+    @EnvironmentObject var store: FeedStore
+    @State private var autoRedirect = false
+    @State private var exportDoc: UserscriptDocument?
+    @State private var showExporter = false
+    @State private var shareFileURL: URL?
+    @State private var statusNote: String?
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Auto-redirect supported links", isOn: $autoRedirect)
+            } header: {
+                Text("Safari Userscript Options")
+            } footer: {
+                Text("When off, a sleek floating \"Open in Blitterski\" button appears on Twitter and Bluesky posts and profiles. When on, Safari opens them in Blitterski automatically.")
+            }
+
+            Section {
+                Button {
+                    UIPasteboard.general.string = DeepLinkUserscript.script(autoRedirect: autoRedirect)
+                    statusNote = "Userscript copied to clipboard."
+                    store.toast = "Copied Safari userscript"
+                } label: {
+                    Label("Copy Userscript", systemImage: "doc.on.clipboard")
+                }
+
+                Button {
+                    exportDoc = UserscriptDocument(text: DeepLinkUserscript.script(autoRedirect: autoRedirect))
+                    showExporter = true
+                } label: {
+                    Label("Export .user.js…", systemImage: "square.and.arrow.down")
+                }
+
+                if let shareFileURL {
+                    ShareLink(item: shareFileURL) {
+                        Label("Share .user.js file", systemImage: "square.and.arrow.up")
+                    }
+                }
+            } header: {
+                Text("Install Userscript")
+            } footer: {
+                if let statusNote {
+                    Text(statusNote)
+                        .foregroundStyle(.green)
+                } else {
+                    Text("Works with Userscripts, Stay, and Tampermonkey on iOS Safari and Mac. Supports x.com, twitter.com, and bsky.app posts & profiles.")
+                }
+            }
+
+            Section {
+                Button {
+                    UIPasteboard.general.string = DeepLinkUserscript.bookmarklet
+                    statusNote = "Bookmarklet copied to clipboard."
+                    store.toast = "Copied bookmarklet"
+                } label: {
+                    Label("Copy Bookmarklet", systemImage: "bookmark")
+                }
+            } header: {
+                Text("No Extension? Use a Bookmarklet")
+            } footer: {
+                Text("Bookmark any page in Safari, edit the bookmark, and replace its address with the copied bookmarklet. Tap it on any Twitter or Bluesky page to jump into Blitterski.")
+            }
+
+            Section("3-Step Setup (iOS Safari & Mac)") {
+                setupStep(
+                    number: "1",
+                    title: "Install a userscript extension",
+                    detail: "Get the free Userscripts or Stay extension from the App Store (or Tampermonkey on Mac Safari)."
+                )
+                setupStep(
+                    number: "2",
+                    title: "Add open-in-blitterski.user.js",
+                    detail: "Tap Export .user.js above and save it to your Userscripts folder, or tap Copy Userscript and paste it into Stay / Tampermonkey."
+                )
+                setupStep(
+                    number: "3",
+                    title: "Enable in Safari & tap Open",
+                    detail: "Allow the extension on x.com, twitter.com, and bsky.app in Safari Extensions, then tap the floating Open in Blitterski button on any post or profile."
+                )
+            }
+
+            Section {
+                HStack {
+                    Text("URL Scheme")
+                    Spacer()
+                    Text("blitterski://open?url=…")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            } footer: {
+                Text("Sideloaded apps can't use Apple Universal Links, so Blitterski uses a custom URL scheme that works on both iPhone and Mac without a paid developer account.")
+            }
+        }
+        .navigationTitle("Open in Blitterski")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { refreshShareFile() }
+        .onChange(of: autoRedirect) { _ in refreshShareFile() }
+        .fileExporter(
+            isPresented: $showExporter,
+            document: exportDoc,
+            contentType: .plainText,
+            defaultFilename: DeepLinkUserscript.filename
+        ) { result in
+            switch result {
+            case .success:
+                statusNote = "Saved \(DeepLinkUserscript.filename)."
+            case .failure(let err):
+                statusNote = "Export failed: \(err.localizedDescription)"
+            }
+        }
+    }
+
+    private func refreshShareFile() {
+        shareFileURL = DeepLinkUserscript.tempFileURL(autoRedirect: autoRedirect)
+    }
+
+    private func setupStep(number: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(number)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(Color.accentColor, in: Circle())
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+

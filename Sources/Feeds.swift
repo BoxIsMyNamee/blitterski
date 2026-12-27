@@ -145,7 +145,16 @@ final class FeedStore: ObservableObject {
     }
     @Published private(set) var profiles: [String: UserProfile] = [:]
     @Published private(set) var bookmarks: [Post] = []
+    @Published private(set) var bookmarksSyncing: Bool = false
+    @Published private(set) var bookmarksLastSynced: Date? = nil
+    @Published private(set) var bookmarksSyncError: String? = nil
     private var bookmarkedIDs: Set<String> = []
+    private var bookmarkSavedAt: [String: Int64] = [:]
+    private var bookmarkDeletedAt: [String: Int64] = [:]
+    private var bookmarksSyncTask: Task<Void, Never>?
+    private var bookmarksSyncNeedsFollowUp = false
+    private var combinedBufferB: [Post] = []
+    private var combinedBufferX: [Post] = []
     private var pendingLikeIDs: Set<String> = []
     private var pendingRepostIDs: Set<String> = []
     private var recentThreadIDs: [String] = []
@@ -165,6 +174,12 @@ final class FeedStore: ObservableObject {
         let savedBookmarks = Self.readBookmarks()
         bookmarks = savedBookmarks
         bookmarkedIDs = Set(savedBookmarks.map(\.id))
+        bookmarkSavedAt = Self.readBookmarkTimestamps("bookmarks.savedAt")
+        bookmarkDeletedAt = Self.readBookmarkTimestamps("bookmarks.deletedAt")
+        let lastSyncTs = UserDefaults.standard.double(forKey: "bookmarks.lastSynced")
+        if lastSyncTs > 0 {
+            bookmarksLastSynced = Date(timeIntervalSince1970: lastSyncTs)
+        }
     }
 
     func bootstrap() async {
@@ -173,6 +188,11 @@ final class FeedStore: ObservableObject {
         bootstrapped = true
         await refreshMyBlueskyAvatar()
         await refreshUnreadAlerts()
+        if bskyDID != nil || bskyHandle != nil {
+            Task { [weak self] in
+                await self?.syncBookmarks(silent: true)
+            }
+        }
     }
 
     func refreshUnreadAlerts() async {
@@ -298,7 +318,17 @@ final class FeedStore: ObservableObject {
                 let fresh = r.posts.filter { !known.contains($0.id) }
                 st.posts = Self.order(Self.unique(st.posts + fresh), feed)
                 st.bskyCursor = r.cursor
-                if fresh.isEmpty && r.cursor == nil { st.canLoadMore = false }
+                if fresh.isEmpty {
+                    if feed.kind == .combined {
+                        // Avoid tight-looping if one side of Combined temporarily returned 0 new posts.
+                        st.retryAfter = Date().addingTimeInterval(5)
+                        if r.cursor == nil && !xConnected && combinedBufferB.isEmpty && combinedBufferX.isEmpty {
+                            st.canLoadMore = false
+                        }
+                    } else if r.cursor == nil {
+                        st.canLoadMore = false
+                    }
+                }
                 st.loading = false
             }
             registerQuotes(r.posts)
@@ -351,10 +381,11 @@ final class FeedStore: ObservableObject {
             }
         }
         if changed { states = next }
+        combinedBufferB.removeAll { AppPrefs.shared.isMuted($0) }
+        combinedBufferX.removeAll { AppPrefs.shared.isMuted($0) }
     }
 
-    /// Alternates Twitter and Bluesky posts 1:1 so neither network dominates the Combined feed,
-    /// then appends any remaining tail from whichever side returned more posts.
+    /// Alternates posts 1:1 (used by Search Top results where all matches should be kept).
     private static func mix(_ x: [Post], _ b: [Post]) -> [Post] {
         if x.isEmpty || b.isEmpty { return x + b }
         var out: [Post] = []
@@ -367,8 +398,53 @@ final class FeedStore: ObservableObject {
         return out
     }
 
+    /// Strictly alternates Bluesky, Twitter, Bluesky, Twitter (`B, X, B, X...`)
+    /// and returns any surplus posts from either network so they can be buffered for the next page.
+    private static func mixStrict(bsky: [Post], x: [Post]) -> (paired: [Post], remB: [Post], remX: [Post]) {
+        let pairCount = min(bsky.count, x.count)
+        var out: [Post] = []
+        out.reserveCapacity(pairCount * 2)
+        for i in 0..<pairCount {
+            out.append(bsky[i])
+            out.append(x[i])
+        }
+        return (out, Array(bsky.dropFirst(pairCount)), Array(x.dropFirst(pairCount)))
+    }
+
     private static func order(_ posts: [Post], _ feed: FeedDef) -> [Post] {
         posts // combined pages are already interleaved; appended pages keep their place
+    }
+
+    private func fetchBskySources(
+        _ bsrc: [FeedDef],
+        cursors: [String: String]
+    ) async -> (posts: [Post], cursors: [String: String], errors: [Error]) {
+        guard bskyHandle != nil, !bsrc.isEmpty else { return ([], [:], []) }
+        let bskyClient = bsky
+        var posts: [Post] = []
+        var nextCursors: [String: String] = [:]
+        var errs: [Error] = []
+        await withTaskGroup(of: (String, [Post], String?, Error?).self) { group in
+            for f in bsrc {
+                let c = cursors[f.id]
+                group.addTask {
+                    do {
+                        let r = f.kind == .bskyTimeline
+                            ? try await bskyClient.timeline(cursor: c)
+                            : try await bskyClient.feed(uri: f.generatorURI ?? "", cursor: c)
+                        return (f.id, r.posts, r.cursor, nil)
+                    } catch {
+                        return (f.id, [], c, error)
+                    }
+                }
+            }
+            for await (fid, p, c, e) in group {
+                posts += p
+                if let c { nextCursors[fid] = c }
+                if let e { errs.append(e) }
+            }
+        }
+        return (posts, nextCursors, errs)
     }
 
     private func fetchPage(_ feed: FeedDef, more: Bool, cursor: String?) async throws -> (posts: [Post], cursor: String?) {
@@ -388,81 +464,145 @@ final class FeedStore: ObservableObject {
             if sources.isEmpty {
                 throw AppError(message: "No sources chosen for Combined. Pick them in Settings > Choose feeds.")
             }
+            if !more {
+                combinedBufferB = []
+                combinedBufferX = []
+            }
             let xOps: [XOp] = sources.compactMap {
                 $0.kind == .xForYou ? .forYou : ($0.kind == .xFollowing ? .following : nil)
             }
             let bsrc = sources.filter { $0.kind == .bskyTimeline || $0.kind == .bskyGenerator }
+            let wantX = !xOps.isEmpty && xConnected
+            let wantB = !bsrc.isEmpty && bskyHandle != nil
+
             var old: [String: String] = [:]
             if more, let c = cursor, let d = c.data(using: .utf8),
                let m = try? JSONDecoder().decode([String: String].self, from: d) { old = m }
 
-            // Fetch Bluesky sources concurrently with Twitter sources so Combined loads faster.
-            let bskyClient = bsky
-            let hasBsky = bskyHandle != nil
-            let oldCursors = old
-            let bskyTask = Task<([Post], [String: String], [Error]), Never> {
-                guard hasBsky, !bsrc.isEmpty else { return ([], [:], []) }
-                var posts: [Post] = []
-                var cursors: [String: String] = [:]
-                var errs: [Error] = []
-                await withTaskGroup(of: (String, [Post], String?, Error?).self) { group in
-                    for f in bsrc {
-                        group.addTask {
-                            do {
-                                let r = f.kind == .bskyTimeline
-                                    ? try await bskyClient.timeline(cursor: more ? oldCursors[f.id] : nil)
-                                    : try await bskyClient.feed(uri: f.generatorURI ?? "", cursor: more ? oldCursors[f.id] : nil)
-                                return (f.id, r.posts, r.cursor, nil)
-                            } catch {
-                                return (f.id, [], nil, error)
-                            }
-                        }
-                    }
-                    for await (fid, p, c, e) in group {
-                        posts += p
-                        if let c { cursors[fid] = c }
-                        if let e { errs.append(e) }
-                    }
-                }
-                return (posts, cursors, errs)
+            let minLikes = AppPrefs.shared.combinedMinLikes
+            let knownIDs: Set<String> = more ? Set((states[feed.id]?.posts ?? []).map(\.id)) : []
+
+            let bufferedB = Self.unique(combinedBufferB).filter {
+                !knownIDs.contains($0.id) && !$0.isReply && $0.likeCount >= minLikes
             }
+            let bufferedX = Self.unique(combinedBufferX).filter {
+                !knownIDs.contains($0.id) && !$0.isReply && $0.likeCount >= minLikes
+            }
+
+            let needBskyFetch = wantB && (!more || bufferedB.count < 10)
+            let needXFetch = wantX && (!more || bufferedX.count < 10)
+
+            // Fetch Bluesky sources concurrently with Twitter sources so Combined loads faster.
+            let bskyTask: Task<(posts: [Post], cursors: [String: String], errors: [Error]), Never>? = needBskyFetch
+                ? Task { await self.fetchBskySources(bsrc, cursors: more ? old : [:]) }
+                : nil
 
             var errors: [Error] = []
             var xErrors: [Error] = []
             var xlists: [[Post]] = []
-            for op in xOps {
-                var (p, e) = await fetchOptionalX(op, more: more)
-                if p.isEmpty && more && xConnected {
-                    // If X's hidden scroll returned nothing, do a fresh reload so tweets don't disappear.
-                    let retry = await fetchOptionalX(op, more: false)
-                    if !retry.0.isEmpty { p = retry.0; e = nil }
-                }
-                xlists.append(p)
-                if let e {
-                    errors.append(e)
-                    xErrors.append(e)
+            if needXFetch {
+                for op in xOps {
+                    var (p, e) = await fetchOptionalX(op, more: more)
+                    if p.isEmpty && more && xConnected {
+                        // If X's hidden scroll returned nothing, do a fresh reload so tweets don't disappear.
+                        let retry = await fetchOptionalX(op, more: false)
+                        if !retry.0.isEmpty { p = retry.0; e = nil }
+                    }
+                    xlists.append(p)
+                    if let e {
+                        errors.append(e)
+                        xErrors.append(e)
+                    }
                 }
             }
-            let (blist, newCursors, bErrors) = await bskyTask.value
-            errors += bErrors
+
+            let blist: [Post]
+            var newCursors: [String: String]
+            if let bskyTask {
+                let res = await bskyTask.value
+                blist = res.posts
+                newCursors = res.cursors
+                errors += res.errors
+            } else {
+                blist = []
+                newCursors = old
+            }
 
             // Several Twitter sources take turns; Bluesky is shuffled so refresh feels fresh.
-            // Keep Combined focused on original posts (and reposts of them) by dropping replies,
-            // and apply the user's minimum-likes threshold if enabled.
-            let minLikes = AppPrefs.shared.combinedMinLikes
+            // Deduplicate against already-displayed posts BEFORE pairing so `loadMore` never breaks B, X, B, X order.
             var xs: [Post] = []
             let longest = xlists.map(\.count).max() ?? 0
             for i in 0..<longest { for l in xlists where i < l.count { xs.append(l[i]) } }
-            let cleanX = Self.unique(xs).filter { !$0.isReply && $0.likeCount >= minLikes }
-            var cleanB = Self.unique(blist).filter { !$0.isReply && $0.likeCount >= minLikes }.shuffled()
-            // Keep each Combined page balanced (~1:1) instead of appending a 50+ Bluesky-only tail
-            // when Bluesky returns many more posts per page than Twitter.
-            if !cleanX.isEmpty && cleanB.count > cleanX.count + 2 {
-                cleanB = Array(cleanB.prefix(cleanX.count + 2))
+
+            let freshX = Self.unique(xs).filter { !knownIDs.contains($0.id) && !$0.isReply && $0.likeCount >= minLikes }
+            var freshB = Self.unique(blist).filter { !knownIDs.contains($0.id) && !$0.isReply && $0.likeCount >= minLikes }
+            freshB.shuffle()
+
+            var cleanX = Self.unique(bufferedX + freshX)
+            var cleanB = Self.unique(bufferedB + freshB)
+
+            // When both networks are connected and one side came up empty after filtering,
+            // fetch one extra page for the short side so we keep pairs strictly balanced.
+            if wantX && wantB {
+                if cleanB.isEmpty && !newCursors.isEmpty {
+                    let extraB = await fetchBskySources(bsrc, cursors: newCursors)
+                    newCursors = extraB.cursors
+                    errors += extraB.errors
+                    var moreB = Self.unique(extraB.posts).filter {
+                        !knownIDs.contains($0.id) && !$0.isReply && $0.likeCount >= minLikes
+                    }
+                    moreB.shuffle()
+                    cleanB = Self.unique(cleanB + moreB)
+                }
+                if cleanX.isEmpty {
+                    var retryX: [Post] = []
+                    for op in xOps {
+                        let (p, e) = await fetchOptionalX(op, more: true)
+                        retryX += p
+                        if let e { errors.append(e); xErrors.append(e) }
+                    }
+                    let moreX = Self.unique(retryX).filter {
+                        !knownIDs.contains($0.id) && !$0.isReply && $0.likeCount >= minLikes
+                    }
+                    cleanX = Self.unique(cleanX + moreX)
+                }
             }
-            let merged = Self.mix(cleanX, cleanB)
-            if merged.isEmpty, let e = errors.first { throw e }
-            if !more, cleanX.isEmpty, !xOps.isEmpty, xConnected, let xErr = xErrors.first {
+
+            let merged: [Post]
+            if wantX && wantB {
+                if !cleanB.isEmpty && !cleanX.isEmpty {
+                    let (paired, remB, remX) = Self.mixStrict(bsky: cleanB, x: cleanX)
+                    combinedBufferB = Array(remB.prefix(120))
+                    combinedBufferX = Array(remX.prefix(120))
+                    merged = paired
+                } else if !more {
+                    // Initial refresh fallback if one network is temporarily unreachable:
+                    // show up to 10 posts from the working network and buffer the rest.
+                    if !cleanB.isEmpty {
+                        merged = Array(cleanB.prefix(10))
+                        combinedBufferB = Array(cleanB.dropFirst(10).prefix(120))
+                        combinedBufferX = []
+                    } else {
+                        merged = Array(cleanX.prefix(10))
+                        combinedBufferX = Array(cleanX.dropFirst(10).prefix(120))
+                        combinedBufferB = []
+                    }
+                } else {
+                    // Never dump an all-Bluesky or all-Twitter tail on loadMore; buffer and retry next scroll.
+                    combinedBufferB = Array(cleanB.prefix(120))
+                    combinedBufferX = Array(cleanX.prefix(120))
+                    merged = []
+                }
+            } else {
+                combinedBufferB = []
+                combinedBufferX = []
+                merged = wantB ? cleanB : cleanX
+            }
+
+            if merged.isEmpty && combinedBufferB.isEmpty && combinedBufferX.isEmpty, let e = errors.first {
+                throw e
+            }
+            if !more, cleanX.isEmpty, wantX, let xErr = xErrors.first {
                 toast = xErr.localizedDescription
             }
             let enc = (try? JSONEncoder().encode(newCursors)).flatMap { String(data: $0, encoding: .utf8) }
@@ -780,7 +920,7 @@ final class FeedStore: ObservableObject {
                     return copy
                 }
                 st.posts = posts
-                st.canLoadMore = false
+                st.canLoadMore = !posts.isEmpty
                 st.error = nil
                 registerQuotes(posts)
             }
@@ -797,15 +937,106 @@ final class FeedStore: ObservableObject {
     }
 
     func loadMoreProfile(_ profile: UserProfile) async {
-        guard profile.network == .bluesky else { return }
         let pKey = Self.profileKey(for: profile)
         let key = "profile:\(pKey)"
+        var st = states[key] ?? State()
+        guard !st.loading, st.canLoadMore, st.loadedOnce, Date() > st.retryAfter else { return }
+
+        switch profile.network {
+        case .bluesky:
+            guard let cursor = st.bskyCursor else { return }
+            st.loading = true
+            states[key] = st
+            do {
+                let res = try await bsky.authorFeed(actor: profile.bskyActor, cursor: cursor)
+                let known = Set(st.posts.map(\.id))
+                let fresh = Self.unique(res.posts).filter { !known.contains($0.id) }
+                st.posts += fresh
+                st.bskyCursor = res.cursor
+                if fresh.isEmpty || res.cursor == nil { st.canLoadMore = false }
+                registerQuotes(fresh)
+            } catch {
+                st.retryAfter = Date().addingTimeInterval(5)
+            }
+            st.loading = false
+            states[key] = st
+
+        case .x:
+            guard xConnected else { return }
+            st.loading = true
+            states[key] = st
+            do {
+                let existingIDs = Set(st.posts.map(\.id))
+                let incoming = try await xActions.loadMoreUserTweets(handle: profile.handle, existingIDs: existingIDs)
+                let resolvedAvatar = (profiles[pKey] ?? profile).avatarURL
+                let targetHandle = profile.handle.lowercased()
+                let fresh = Self.unique(incoming)
+                    .filter { !existingIDs.contains($0.id) }
+                    .map { post -> Post in
+                        guard post.avatarURL == nil,
+                              let av = resolvedAvatar,
+                              post.authorHandle.lowercased() == targetHandle else { return post }
+                        var copy = post
+                        copy.avatarURL = av
+                        return copy
+                    }
+                st.posts += fresh
+                if fresh.isEmpty {
+                    st.canLoadMore = false
+                }
+                registerQuotes(fresh)
+            } catch {
+                st.retryAfter = Date().addingTimeInterval(6)
+            }
+            st.loading = false
+            states[key] = st
+        }
+    }
+
+    func profileLikesState(for profile: UserProfile) -> State {
+        states["profileLikes:\(Self.profileKey(for: profile))"] ?? State()
+    }
+
+    func loadProfileLikes(_ profile: UserProfile) async {
+        guard profile.network == .bluesky else { return }
+        let pKey = Self.profileKey(for: profile)
+        let key = "profileLikes:\(pKey)"
+        recordProfileAccess(pKey)
+        var st = states[key] ?? State()
+        guard !st.loading else { return }
+        st.loading = true
+        st.error = nil
+        states[key] = st
+        do {
+            let res = try await bsky.actorLikes(actor: profile.bskyActor)
+            let posts = Self.unique(res.posts)
+            st.posts = posts
+            st.bskyCursor = res.cursor
+            st.canLoadMore = res.cursor != nil && !posts.isEmpty
+            st.error = nil
+            registerQuotes(posts)
+        } catch is CancellationError {
+            st.loading = false
+            states[key] = st
+            return
+        } catch {
+            st.error = error.localizedDescription
+        }
+        st.loading = false
+        st.loadedOnce = true
+        states[key] = st
+    }
+
+    func loadMoreProfileLikes(_ profile: UserProfile) async {
+        guard profile.network == .bluesky else { return }
+        let pKey = Self.profileKey(for: profile)
+        let key = "profileLikes:\(pKey)"
         var st = states[key] ?? State()
         guard !st.loading, st.canLoadMore, st.loadedOnce, let cursor = st.bskyCursor else { return }
         st.loading = true
         states[key] = st
         do {
-            let res = try await bsky.authorFeed(actor: profile.bskyActor, cursor: cursor)
+            let res = try await bsky.actorLikes(actor: profile.bskyActor, cursor: cursor)
             let known = Set(st.posts.map(\.id))
             let fresh = Self.unique(res.posts).filter { !known.contains($0.id) }
             st.posts += fresh
@@ -813,7 +1044,7 @@ final class FeedStore: ObservableObject {
             if fresh.isEmpty || res.cursor == nil { st.canLoadMore = false }
             registerQuotes(fresh)
         } catch {
-            // Keep existing posts; user can scroll again later.
+            st.retryAfter = Date().addingTimeInterval(5)
         }
         st.loading = false
         states[key] = st
@@ -825,6 +1056,7 @@ final class FeedStore: ObservableObject {
         if recentProfileKeys.count > 25 {
             let evicted = recentProfileKeys.removeFirst()
             states.removeValue(forKey: "profile:\(evicted)")
+            states.removeValue(forKey: "profileLikes:\(evicted)")
         }
         if profiles.count > 200 {
             let keep = Set(recentProfileKeys)
@@ -935,7 +1167,73 @@ final class FeedStore: ObservableObject {
         }
     }
 
-    // MARK: Bookmarks (local, cross-network)
+    private func registerDeepLinkPost(_ post: Post) {
+        var st = states["deeplink"] ?? State()
+        if let idx = st.posts.firstIndex(where: { $0.id == post.id }) {
+            st.posts[idx] = post
+        } else {
+            st.posts.append(post)
+            if st.posts.count > 50 {
+                st.posts = Array(st.posts.suffix(50))
+            }
+        }
+        states["deeplink"] = st
+        registerQuotes([post])
+    }
+
+    func loadPost(from target: DeepLinkTarget) async -> Post? {
+        switch target {
+        case .xPost(_, let id, let url):
+            if let existing = post(id: id) { return existing }
+            guard xConnected else { return nil }
+            guard let fetched = try? await xActions.fetchTweet(statusURL: url) else { return nil }
+            registerDeepLinkPost(fetched)
+            return fetched
+
+        case .bskyPost(let actor, let rkey, _):
+            let suffix = "/app.bsky.feed.post/\(rkey)"
+            let actorLower = actor.lowercased()
+            for (k, s) in states where k != "quoted" {
+                if let existing = s.posts.first(where: {
+                    $0.network == .bluesky
+                        && $0.id.hasSuffix(suffix)
+                        && ($0.authorDID?.lowercased() == actorLower || $0.authorHandle.lowercased() == actorLower)
+                }) {
+                    return existing
+                }
+            }
+            if let bookmarked = bookmarks.first(where: {
+                $0.network == .bluesky
+                    && $0.id.hasSuffix(suffix)
+                    && ($0.authorDID?.lowercased() == actorLower || $0.authorHandle.lowercased() == actorLower)
+            }) {
+                return bookmarked
+            }
+            guard let fetched = try? await bsky.resolvePost(actor: actor, rkey: rkey) else { return nil }
+            registerDeepLinkPost(fetched)
+            return fetched
+
+        case .xProfile, .bskyProfile:
+            return nil
+        }
+    }
+
+    // MARK: Bookmarks (local + Bluesky ATProto cross-device sync)
+
+    private struct BookmarksSyncPayload: Codable {
+        struct Entry: Codable {
+            var post: Post
+            var savedAt: Int64
+        }
+        var version: Int = 1
+        var updatedAt: Int64
+        var entries: [Entry]
+        var deleted: [String: Int64]
+    }
+
+    private static func nowMillis() -> Int64 {
+        Int64(Date().timeIntervalSince1970 * 1000)
+    }
 
     func isBookmarked(_ p: Post) -> Bool {
         bookmarkedIDs.contains(p.id)
@@ -943,25 +1241,208 @@ final class FeedStore: ObservableObject {
 
     func toggleBookmark(_ p: Post) {
         let cur = post(id: p.id) ?? p
+        let now = Self.nowMillis()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         if let idx = bookmarks.firstIndex(where: { $0.id == cur.id }) {
             bookmarks.remove(at: idx)
             bookmarkedIDs.remove(cur.id)
+            bookmarkSavedAt.removeValue(forKey: cur.id)
+            bookmarkDeletedAt[cur.id] = now
             toast = "Removed from Bookmarks"
         } else {
             bookmarks.insert(cur, at: 0)
             bookmarkedIDs.insert(cur.id)
+            bookmarkSavedAt[cur.id] = now
+            bookmarkDeletedAt.removeValue(forKey: cur.id)
             toast = "Saved to Bookmarks"
         }
         Self.writeBookmarks(bookmarks)
+        Self.writeBookmarkTimestamps(bookmarkSavedAt, key: "bookmarks.savedAt")
+        Self.writeBookmarkTimestamps(bookmarkDeletedAt, key: "bookmarks.deletedAt")
+        scheduleBookmarksSync()
     }
 
     func restoreBookmarks(_ posts: [Post]) {
         var seen = Set<String>()
         let deduped = posts.filter { seen.insert($0.id).inserted }
+        let now = Self.nowMillis()
         bookmarks = deduped
         bookmarkedIDs = seen
+        var nextSaved: [String: Int64] = [:]
+        for (idx, p) in deduped.enumerated() {
+            nextSaved[p.id] = bookmarkSavedAt[p.id] ?? (now - Int64(idx))
+            bookmarkDeletedAt.removeValue(forKey: p.id)
+        }
+        bookmarkSavedAt = nextSaved
         Self.writeBookmarks(deduped)
+        Self.writeBookmarkTimestamps(bookmarkSavedAt, key: "bookmarks.savedAt")
+        Self.writeBookmarkTimestamps(bookmarkDeletedAt, key: "bookmarks.deletedAt")
+        scheduleBookmarksSync()
+    }
+
+    func syncBookmarksNow() async {
+        await syncBookmarks(silent: false)
+    }
+
+    private func scheduleBookmarksSync() {
+        guard bskyDID != nil || bskyHandle != nil else { return }
+        bookmarksSyncTask?.cancel()
+        bookmarksSyncTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard let self, !Task.isCancelled else { return }
+            await self.syncBookmarks(silent: true)
+        }
+    }
+
+    private func syncBookmarks(silent: Bool) async {
+        guard bskyDID != nil || bskyHandle != nil else {
+            if !silent {
+                bookmarksSyncError = "Sign in to Bluesky in Settings to sync bookmarks."
+            }
+            return
+        }
+        if bookmarksSyncing {
+            bookmarksSyncNeedsFollowUp = true
+            return
+        }
+        bookmarksSyncing = true
+        if !silent {
+            bookmarksSyncError = nil
+        }
+        defer { bookmarksSyncing = false }
+
+        while true {
+            bookmarksSyncNeedsFollowUp = false
+            do {
+                let remoteRecord = try await bsky.loadBookmarksRecord()
+                let remotePayload: BookmarksSyncPayload? = remoteRecord.flatMap {
+                    try? JSONDecoder().decode(BookmarksSyncPayload.self, from: $0.payload)
+                }
+
+                let now = Self.nowMillis()
+                var mergedDeleted = bookmarkDeletedAt
+                if let remoteDeleted = remotePayload?.deleted {
+                    for (id, ts) in remoteDeleted {
+                        mergedDeleted[id] = max(mergedDeleted[id] ?? 0, ts)
+                    }
+                }
+
+                var entryMap: [String: BookmarksSyncPayload.Entry] = [:]
+                for (idx, p) in bookmarks.enumerated() {
+                    let ts = bookmarkSavedAt[p.id] ?? (now - Int64(idx))
+                    entryMap[p.id] = BookmarksSyncPayload.Entry(post: p, savedAt: ts)
+                }
+                if let remoteEntries = remotePayload?.entries {
+                    for e in remoteEntries {
+                        if let existing = entryMap[e.post.id] {
+                            if e.savedAt > existing.savedAt {
+                                entryMap[e.post.id] = e
+                            }
+                        } else {
+                            entryMap[e.post.id] = e
+                        }
+                    }
+                }
+
+                // Apply tombstones: newer delete wins; newer re-bookmark clears tombstone.
+                for (id, delTs) in Array(mergedDeleted) {
+                    if let entry = entryMap[id] {
+                        if delTs >= entry.savedAt {
+                            entryMap.removeValue(forKey: id)
+                        } else {
+                            mergedDeleted.removeValue(forKey: id)
+                        }
+                    }
+                }
+
+                // Prune tombstones older than 90 days and cap at 500 entries.
+                let cutoff = now - (90 * 86_400_000)
+                mergedDeleted = mergedDeleted.filter { $0.value >= cutoff }
+                if mergedDeleted.count > 500 {
+                    let newest = mergedDeleted.sorted { $0.value > $1.value }.prefix(500)
+                    mergedDeleted = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
+                }
+
+                let sortedEntries = entryMap.values.sorted { a, b in
+                    if a.savedAt != b.savedAt { return a.savedAt > b.savedAt }
+                    return a.post.createdAt > b.post.createdAt
+                }
+                let mergedPosts = sortedEntries.map(\.post)
+                let mergedSavedAt = Dictionary(uniqueKeysWithValues: sortedEntries.map { ($0.post.id, $0.savedAt) })
+
+                let localIDs = bookmarks.map(\.id)
+                let mergedIDs = mergedPosts.map(\.id)
+                if localIDs != mergedIDs || bookmarkSavedAt != mergedSavedAt || bookmarkDeletedAt != mergedDeleted {
+                    bookmarks = mergedPosts
+                    bookmarkedIDs = Set(mergedIDs)
+                    bookmarkSavedAt = mergedSavedAt
+                    bookmarkDeletedAt = mergedDeleted
+                    Self.writeBookmarks(mergedPosts)
+                    Self.writeBookmarkTimestamps(mergedSavedAt, key: "bookmarks.savedAt")
+                    Self.writeBookmarkTimestamps(mergedDeleted, key: "bookmarks.deletedAt")
+                }
+
+                let remoteIDs = remotePayload?.entries.map(\.post.id) ?? []
+                let remoteSavedAt = Dictionary(
+                    (remotePayload?.entries ?? []).map { ($0.post.id, $0.savedAt) },
+                    uniquingKeysWith: { max($0, $1) }
+                )
+                let remoteDeleted = remotePayload?.deleted ?? [:]
+                let needsUpload: Bool
+                if remotePayload == nil {
+                    needsUpload = !sortedEntries.isEmpty || !mergedDeleted.isEmpty
+                } else {
+                    needsUpload = remoteIDs != mergedIDs || remoteSavedAt != mergedSavedAt || remoteDeleted != mergedDeleted
+                }
+
+                if needsUpload, let data = Self.encodeBookmarksSyncPayload(
+                    entries: sortedEntries,
+                    deleted: mergedDeleted,
+                    updatedAt: now
+                ) {
+                    try await bsky.saveBookmarksRecord(data, updatedAt: Date())
+                }
+
+                let syncedAt = Date()
+                bookmarksLastSynced = syncedAt
+                bookmarksSyncError = nil
+                UserDefaults.standard.set(syncedAt.timeIntervalSince1970, forKey: "bookmarks.lastSynced")
+            } catch {
+                if !silent {
+                    bookmarksSyncError = error.localizedDescription
+                }
+            }
+            if !bookmarksSyncNeedsFollowUp { break }
+        }
+    }
+
+    private static func encodeBookmarksSyncPayload(
+        entries: [BookmarksSyncPayload.Entry],
+        deleted: [String: Int64],
+        updatedAt: Int64
+    ) -> Data? {
+        let encoder = JSONEncoder()
+        var slice = Array(entries.prefix(250))
+        while true {
+            let payload = BookmarksSyncPayload(version: 1, updatedAt: updatedAt, entries: slice, deleted: deleted)
+            guard let data = try? encoder.encode(payload) else { return nil }
+            if data.count <= 450_000 || slice.count <= 10 {
+                return data
+            }
+            slice = Array(slice.prefix(max(10, (slice.count * 3) / 4)))
+        }
+    }
+
+    private static func readBookmarkTimestamps(_ key: String) -> [String: Int64] {
+        guard let d = UserDefaults.standard.data(forKey: key),
+              let map = try? JSONDecoder().decode([String: Int64].self, from: d) else { return [:] }
+        return map
+    }
+
+    private static func writeBookmarkTimestamps(_ map: [String: Int64], key: String) {
+        if let d = try? JSONEncoder().encode(map) {
+            UserDefaults.standard.set(d, forKey: key)
+        }
     }
 
     private static func bookmarksURL() -> URL? {
@@ -1251,10 +1732,17 @@ final class FeedStore: ObservableObject {
                 next[k] = st
             }
             states = next
+            combinedBufferB.removeAll { $0.id == post.id }
+            combinedBufferX.removeAll { $0.id == post.id }
             if let idx = bookmarks.firstIndex(where: { $0.id == post.id }) {
                 bookmarks.remove(at: idx)
                 bookmarkedIDs.remove(post.id)
+                bookmarkSavedAt.removeValue(forKey: post.id)
+                bookmarkDeletedAt[post.id] = Self.nowMillis()
                 Self.writeBookmarks(bookmarks)
+                Self.writeBookmarkTimestamps(bookmarkSavedAt, key: "bookmarks.savedAt")
+                Self.writeBookmarkTimestamps(bookmarkDeletedAt, key: "bookmarks.deletedAt")
+                scheduleBookmarksSync()
             }
             Self.clearFeedDiskCaches()
             toast = "Post deleted"
@@ -1279,12 +1767,16 @@ final class FeedStore: ObservableObject {
         Secrets.save(creds, key: XSession.key)
         xConnected = true
         states = [:]
+        combinedBufferB = []
+        combinedBufferX = []
     }
 
     func disconnectX() async {
         Secrets.clear(key: XSession.key)
         xConnected = false
         states = [:]
+        combinedBufferB = []
+        combinedBufferX = []
         recentThreadIDs = []
         recentProfileKeys = []
         Self.clearFeedDiskCaches()
@@ -1300,17 +1792,27 @@ final class FeedStore: ObservableObject {
         bskyHandle = await bsky.handle
         bskyDID = await bsky.did
         states = [:]
+        combinedBufferB = []
+        combinedBufferX = []
         await refreshMyBlueskyAvatar()
         await fetchSavedFeeds(config)
+        Task { [weak self] in
+            await self?.syncBookmarks(silent: true)
+        }
     }
 
     func logoutBluesky() async {
+        bookmarksSyncTask?.cancel()
+        bookmarksSyncTask = nil
+        bookmarksSyncError = nil
         await bsky.logout()
         bskyHandle = nil
         bskyDID = nil
         bskyAvatarURL = nil
         UserDefaults.standard.removeObject(forKey: "bsky.avatarURL")
         states = [:]
+        combinedBufferB = []
+        combinedBufferX = []
         notifs = []
         notifError = nil
         searchSuggestions = []
@@ -1342,6 +1844,8 @@ final class FeedStore: ObservableObject {
         }
 
         states = [:]
+        combinedBufferB = []
+        combinedBufferX = []
         notifs = []
         notifError = nil
         searchSuggestions = []
@@ -1351,6 +1855,9 @@ final class FeedStore: ObservableObject {
 
         if bskyDID != nil || bskyHandle != nil {
             await refreshMyBlueskyAvatar()
+            Task { [weak self] in
+                await self?.syncBookmarks(silent: true)
+            }
         }
     }
 
@@ -1380,6 +1887,8 @@ final class FeedStore: ObservableObject {
                 }
             }
             if changed { states = next }
+            combinedBufferB.removeAll { $0.id == post.id }
+            combinedBufferX.removeAll { $0.id == post.id }
         }
         switch post.network {
         case .bluesky:

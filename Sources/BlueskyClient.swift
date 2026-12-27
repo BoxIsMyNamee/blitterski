@@ -336,11 +336,105 @@ actor BlueskyClient {
         if clean.hasPrefix("@") { clean.removeFirst() }
         var q = [
             URLQueryItem(name: "actor", value: clean),
-            URLQueryItem(name: "limit", value: "35"),
+            URLQueryItem(name: "limit", value: "50"),
             URLQueryItem(name: "filter", value: "posts_no_replies"),
         ]
         if let cursor { q.append(URLQueryItem(name: "cursor", value: cursor)) }
         return try BlueskyClient.decodeFeed(try await get("app.bsky.feed.getAuthorFeed", q))
+    }
+
+    func actorLikes(actor: String, cursor: String? = nil) async throws -> (posts: [Post], cursor: String?) {
+        var clean = actor.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("@") { clean.removeFirst() }
+        var q = [
+            URLQueryItem(name: "actor", value: clean),
+            URLQueryItem(name: "limit", value: "50"),
+        ]
+        if let cursor { q.append(URLQueryItem(name: "cursor", value: cursor)) }
+        return try BlueskyClient.decodeFeed(try await get("app.bsky.feed.getActorLikes", q))
+    }
+
+    func post(uri: String) async throws -> Post? {
+        let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let data = try await get("app.bsky.feed.getPosts", [
+            URLQueryItem(name: "uris", value: trimmed),
+        ])
+        let r = try JSONDecoder().decode(BskySearchResponse.self, from: data)
+        return r.posts.first.map { BlueskyClient.map($0, repostedBy: nil) }
+    }
+
+    func resolvePost(actor: String, rkey: String) async throws -> Post? {
+        var cleanActor = actor.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanActor.hasPrefix("@") { cleanActor.removeFirst() }
+        let cleanRkey = rkey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanActor.isEmpty, !cleanRkey.isEmpty else { return nil }
+        let did: String
+        if cleanActor.hasPrefix("did:") {
+            did = cleanActor
+        } else {
+            let rdata = try await get("com.atproto.identity.resolveHandle", [
+                URLQueryItem(name: "handle", value: cleanActor),
+            ])
+            guard let robj = try JSONSerialization.jsonObject(with: rdata) as? [String: Any],
+                  let resolved = robj["did"] as? String, !resolved.isEmpty else { return nil }
+            did = resolved
+        }
+        let uri = "at://\(did)/app.bsky.feed.post/\(cleanRkey)"
+        return try await post(uri: uri)
+    }
+
+    func resolvePostURL(_ url: URL) async throws -> Post? {
+        let raw = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.hasPrefix("at://") {
+            return try await post(uri: raw)
+        }
+        guard let host = url.host?.lowercased(), host.contains("bsky.app") else { return nil }
+        let parts = url.pathComponents.filter { $0 != "/" }
+        guard parts.count >= 4, parts[0] == "profile", parts[2] == "post" else { return nil }
+        return try await resolvePost(actor: parts[1], rkey: parts[3])
+    }
+
+    private static let bookmarksCollection = "app.blitterski.bookmarks"
+    private static let bookmarksRkey = "self"
+
+    /// Saves an opaque bookmarks payload to the user's Bluesky ATProto repository.
+    /// Uses a base64 string field with `validate: false` so floats/dates inside `Post` never fail DAG-CBOR validation.
+    func saveBookmarksRecord(_ payload: Data, updatedAt: Date = Date()) async throws {
+        guard let did = session?.did else { throw BskyError.notLoggedIn }
+        let body: [String: Any] = [
+            "repo": did,
+            "collection": Self.bookmarksCollection,
+            "rkey": Self.bookmarksRkey,
+            "validate": false,
+            "record": [
+                "$type": Self.bookmarksCollection,
+                "updatedAt": Self.formatDate(updatedAt),
+                "payloadB64": payload.base64EncodedString(),
+            ],
+        ]
+        _ = try await send("com.atproto.repo.putRecord", body)
+    }
+
+    /// Loads the user's synced bookmarks record from their Bluesky ATProto repository.
+    /// Returns `nil` if no record exists yet (HTTP 400/404 / RecordNotFound).
+    func loadBookmarksRecord() async throws -> (payload: Data, updatedAt: Date)? {
+        guard let did = session?.did else { throw BskyError.notLoggedIn }
+        do {
+            let data = try await get("com.atproto.repo.getRecord", [
+                URLQueryItem(name: "repo", value: did),
+                URLQueryItem(name: "collection", value: Self.bookmarksCollection),
+                URLQueryItem(name: "rkey", value: Self.bookmarksRkey),
+            ])
+            guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let value = obj["value"] as? [String: Any],
+                  let b64 = value["payloadB64"] as? String,
+                  let payload = Data(base64Encoded: b64) else { return nil }
+            let updatedAt = (value["updatedAt"] as? String).map(Self.parseDate) ?? Date.distantPast
+            return (payload, updatedAt)
+        } catch let BskyError.http(code, body) where code == 400 || code == 404 || body.contains("RecordNotFound") || body.contains("Could not locate record") {
+            return nil
+        }
     }
 
     static func mapActor(_ a: BskyActor) -> UserProfile {
@@ -1160,8 +1254,12 @@ actor BlueskyClient {
     }
 
     private static func now() -> String {
+        formatDate(Date())
+    }
+
+    private static func formatDate(_ date: Date) -> String {
         isoLock.lock()
         defer { isoLock.unlock() }
-        return isoFractional.string(from: Date())
+        return isoFractional.string(from: date)
     }
 }
