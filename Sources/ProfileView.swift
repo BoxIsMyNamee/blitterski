@@ -503,25 +503,34 @@ struct ProfileView: View {
 
     private func tabBar(for network: Network) -> some View {
         let tabs = ProfileTab.tabs(for: network)
-        return ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 4) {
-                    ForEach(tabs) { tab in
-                        tabButton(tab)
-                            .id(tab)
-                    }
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                ForEach(tabs) { tab in
+                    tabButton(tab, expand: true)
                 }
-                .padding(.horizontal, 8)
             }
-            .onChange(of: selectedTab) { tab in
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    proxy.scrollTo(tab, anchor: .center)
+            .padding(.horizontal, 4)
+
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        ForEach(tabs) { tab in
+                            tabButton(tab, expand: false)
+                                .id(tab)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                }
+                .onChange(of: selectedTab) { tab in
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(tab, anchor: .center)
+                    }
                 }
             }
         }
     }
 
-    private func tabButton(_ tab: ProfileTab) -> some View {
+    private func tabButton(_ tab: ProfileTab, expand: Bool) -> some View {
         let active = selectedTab == tab
         return Button {
             withAnimation(.easeInOut(duration: 0.18)) { selectedTab = tab }
@@ -530,14 +539,16 @@ struct ProfileView: View {
                 Text(tab.rawValue)
                     .font(.subheadline.weight(active ? .semibold : .regular))
                     .foregroundStyle(active ? .primary : .secondary)
+                    .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, expand ? 6 : 10)
                 Capsule()
                     .fill(active ? theme.accent : Color.clear)
                     .frame(height: 2.5)
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 6)
             }
             .padding(.top, 8)
+            .frame(maxWidth: expand ? .infinity : nil)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

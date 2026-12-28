@@ -389,10 +389,10 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 // Early DOM checks at 1.0s, 2.0s, 3.5s, and 5.5s so profiles finish as soon as content renders.
                 Task { @MainActor [weak self] in
                     let steps: [UInt64] = [
-                        1_000_000_000, // 1.0s
-                        1_000_000_000, // 2.0s
-                        1_500_000_000, // 3.5s
-                        2_000_000_000  // 5.5s
+                        2_200_000_000, // 2.2s (gives UserTweets GraphQL time to arrive first)
+                        1_300_000_000, // 3.5s
+                        1_500_000_000, // 5.0s
+                        2_000_000_000  // 7.0s
                     ]
                     for (idx, delay) in steps.enumerated() {
                         try? await Task.sleep(nanoseconds: delay)
@@ -624,6 +624,49 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             }
             return '';
           };
+          const findName = (a, handle) => {
+            const u = a.querySelector('[data-testid="User-Name"] span');
+            const ut = (u?.textContent || '').trim();
+            if (ut && !ut.startsWith('@')) return ut;
+            const target = '/' + handle.toLowerCase();
+            for (const al of a.querySelectorAll('a[href]')) {
+              if ((al.getAttribute('href') || '').toLowerCase() !== target) continue;
+              const lines = (al.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+              const cand = lines.find(s => !s.startsWith('@') && s.toLowerCase() !== handle.toLowerCase());
+              if (cand) return cand;
+            }
+            return handle;
+          };
+          const parseCount = (raw) => {
+            const s = (raw || '').replace(/,/g, '').trim();
+            const m = s.match(/(\\d+(?:\\.\\d+)?)\\s*([KkMm])?/);
+            if (!m) return 0;
+            let n = parseFloat(m[1]);
+            const suf = (m[2] || '').toLowerCase();
+            if (suf === 'k') n *= 1000;
+            else if (suf === 'm') n *= 1000000;
+            return Math.round(n);
+          };
+          const readActionCount = (a, testIds, labelRe) => {
+            for (const tid of testIds) {
+              const el = a.querySelector('[data-testid="' + tid + '"]');
+              if (el) {
+                const txt = (el.innerText || '').trim();
+                if (txt) return parseCount(txt);
+                const al = el.getAttribute('aria-label') || '';
+                if (/\\d/.test(al)) return parseCount(al);
+              }
+            }
+            for (const b of a.querySelectorAll('button, [role="button"]')) {
+              const al = (b.getAttribute('aria-label') || '').trim();
+              if (labelRe.test(al)) {
+                const txt = (b.innerText || '').trim();
+                if (txt) return parseCount(txt);
+                if (/\\d/.test(al)) return parseCount(al);
+              }
+            }
+            return 0;
+          };
           const arts = root.querySelectorAll('article[data-testid="tweet"], article');
           for (const a of arts) {
             try {
@@ -635,22 +678,22 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
               const handle = m[1], id = m[2];
               if (seen.has(id)) continue;
               seen.add(id);
-              let name = (a.querySelector('[data-testid="User-Name"] span')?.textContent || '').trim();
-              if (!name || name.startsWith('@')) {
-                const authorLink = a.querySelector('a[href="/' + handle + '"]');
-                const cand = (authorLink?.innerText || '').split('\\n').map(s => s.trim()).find(s => s && !s.startsWith('@'));
-                if (cand) name = cand;
-              }
-              if (!name) name = handle;
+              const name = findName(a, handle);
               const textEl = a.querySelector('[data-testid="tweetText"]') || a.querySelector('div[lang]');
               const text = (textEl?.innerText || '').trim();
-              const dt = a.querySelector('time')?.getAttribute('datetime') || '';
+              const timeEl = a.querySelector('time');
+              const dt = timeEl?.getAttribute('datetime') || '';
+              const relTime = (timeEl?.textContent || link?.textContent || '').trim();
               const av = findAvatar(a);
               const imgs = Array.from(a.querySelectorAll('[data-testid="tweetPhoto"] img, img[src*="pbs.twimg.com/media"]'))
                 .map(i => i.src).filter(Boolean);
               if (!text && imgs.length === 0) continue;
               const social = a.querySelector('[data-testid="socialContext"]')?.innerText || '';
-              out.push({ id, handle, name, text, dt, av, imgs, social });
+              const replyCount = readActionCount(a, ['reply'], /reply|replies/i);
+              const repostCount = readActionCount(a, ['retweet', 'unretweet'], /repost|retweet/i);
+              const likeCount = readActionCount(a, ['like', 'unlike'], /like/i);
+              const liked = !!a.querySelector('[data-testid="unlike"]');
+              out.push({ id, handle, name, text, dt, relTime, av, imgs, social, replyCount, repostCount, likeCount, liked });
             } catch (e) {}
           }
           return JSON.stringify(out);
@@ -667,13 +710,18 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? handle
             let text = (item["text"] as? String) ?? ""
             let dtStr = (item["dt"] as? String) ?? ""
-            let date = dtStr.isEmpty ? Date() : BlueskyClient.parseDate(dtStr)
+            let relStr = (item["relTime"] as? String) ?? ""
+            let date = Self.parseDOMDate(dtStr, relative: relStr)
             let avStr = (item["av"] as? String)?.replacingOccurrences(of: "_normal.", with: "_bigger.")
             let fallbackAv: URL? = (fallbackProfile?.handle.lowercased() == handle.lowercased()) ? fallbackProfile?.avatarURL : nil
             let avURL = avStr.flatMap { $0.isEmpty ? nil : URL(string: $0) } ?? fallbackAv
             let imgs = ((item["imgs"] as? [String]) ?? []).compactMap(URL.init(string:))
             let social = (item["social"] as? String) ?? ""
             let repostedBy = social.lowercased().contains("repost") ? social.replacingOccurrences(of: " reposted", with: "", options: .caseInsensitive) : nil
+            let replyCount = (item["replyCount"] as? Int) ?? 0
+            let repostCount = (item["repostCount"] as? Int) ?? 0
+            let likeCount = (item["likeCount"] as? Int) ?? 0
+            let liked = (item["liked"] as? Bool) ?? false
             return Post(
                 id: id,
                 network: .x,
@@ -682,9 +730,13 @@ final class XActionRunner: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 avatarURL: avURL,
                 text: text,
                 createdAt: date,
+                replyCount: replyCount,
+                repostCount: repostCount,
+                likeCount: likeCount,
                 images: imgs,
                 repostedBy: repostedBy,
-                url: URL(string: "https://x.com/\(handle)/status/\(id)")
+                url: URL(string: "https://x.com/\(handle)/status/\(id)"),
+                liked: liked
             )
         }
     }
