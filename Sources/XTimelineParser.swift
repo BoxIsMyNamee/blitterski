@@ -724,13 +724,28 @@ enum XTimelineParser {
                 images.append(u)
             }
         }
-        // Fallback: if Relay media_entities2 used an unexpected nested shape, scan it directly for media URLs.
+        // Fallback: if Relay media_entities2 used an unexpected nested shape, scan it directly for image & video URLs.
         if images.isEmpty && videos.isEmpty, let m2Any = r["media_entities2"] {
             var foundImgs: [String] = []
+            var foundHLS: String?
+            var foundMP4: String?
+            var foundPoster: String?
+            var looksGif = false
             func scanMedia(_ obj: Any, depth: Int) {
                 guard depth < 8 else { return }
-                if let s = obj as? String, s.hasPrefix("http"), s.contains("pbs.twimg.com/media/") {
-                    if !foundImgs.contains(s) { foundImgs.append(s) }
+                if let s = obj as? String, s.hasPrefix("http") {
+                    if s.contains("pbs.twimg.com/media/") {
+                        if !foundImgs.contains(s) { foundImgs.append(s) }
+                    } else if s.contains("video.twimg.com/") {
+                        if s.contains("tweet_video/") { looksGif = true }
+                        if s.contains(".m3u8") {
+                            if foundHLS == nil { foundHLS = s }
+                        } else if s.contains(".mp4") {
+                            foundMP4 = s
+                        }
+                    } else if s.contains("video_thumb/") {
+                        if foundPoster == nil { foundPoster = s }
+                    }
                 } else if let dict = obj as? [String: Any] {
                     for (_, v) in dict { scanMedia(v, depth: depth + 1) }
                 } else if let arr = obj as? [Any] {
@@ -738,7 +753,16 @@ enum XTimelineParser {
                 }
             }
             scanMedia(m2Any, depth: 0)
-            images = foundImgs.compactMap(URL.init(string:))
+            let playURL = (looksGif ? (foundMP4 ?? foundHLS) : (foundHLS ?? foundMP4)).flatMap(URL.init(string:))
+            if let playURL {
+                videos.append(PostVideo(url: playURL,
+                                        poster: foundPoster.flatMap(URL.init(string:)),
+                                        gif: looksGif,
+                                        aspectRatio: nil,
+                                        downloadURL: foundMP4.flatMap(URL.init(string:))))
+            } else {
+                images = foundImgs.compactMap(URL.init(string:))
+            }
         }
         text = decodeEntities(text).trimmingCharacters(in: .whitespacesAndNewlines)
         if !images.isEmpty || !videos.isEmpty || quote != nil {
@@ -766,8 +790,9 @@ enum XTimelineParser {
         let poll = parsePoll(r)
         let cardPreview = (images.isEmpty && videos.isEmpty && poll == nil) ? parseCard(r) : nil
 
-        // Reject empty ghost stubs (e.g. minimal tweet references with no text, media, quote, poll, or card).
-        if text.isEmpty && images.isEmpty && videos.isEmpty && quote == nil && poll == nil && cardPreview == nil {
+        // Reject empty ghost stubs or bare unexpanded t.co links with no media/quote/poll/card.
+        let isBareTco = text.range(of: #"^https?://t\.co/[A-Za-z0-9]+$"#, options: .regularExpression) != nil
+        if (text.isEmpty || isBareTco) && images.isEmpty && videos.isEmpty && quote == nil && poll == nil && cardPreview == nil {
             return nil
         }
 

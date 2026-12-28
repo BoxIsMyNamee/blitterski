@@ -276,7 +276,7 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                     let posts = try XTimelineParser.parse(data)
                     let diag = XTimelineParser.diagnose(data)
                     await MainActor.run {
-                        XWebSource.lastDebugSummary = "op=\(opName) status=\(status) bytes=\(data.count) parsed=\(posts.count)\nops=[\(opsSnapshot)]\n\(diag)"
+                        XWebSource.lastDebugSummary = "wanted=\(op.rawValue) op=\(opName) status=\(status) bytes=\(data.count) parsed=\(posts.count)\nops=[\(opsSnapshot)]\n\(diag)"
                         guard let self, self.pendingToken == token, let cont = self.pending else { return }
                         guard !posts.isEmpty else {
                             self.lastEmptyNote = "\(opName) \(status) parsed 0 (\(data.count)B, \(diag))"
@@ -289,7 +289,7 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                 } catch {
                     let diag = XTimelineParser.diagnose(data)
                     await MainActor.run {
-                        XWebSource.lastDebugSummary = "op=\(opName) status=\(status) bytes=\(data.count) err=\(error.localizedDescription)\nops=[\(opsSnapshot)]\n\(diag)"
+                        XWebSource.lastDebugSummary = "wanted=\(op.rawValue) op=\(opName) status=\(status) bytes=\(data.count) err=\(error.localizedDescription)\nops=[\(opsSnapshot)]\n\(diag)"
                         guard let self, self.pendingToken == token, let cont = self.pending else { return }
                         self.pending = nil
                         self.currentOp = nil
@@ -309,7 +309,7 @@ final class XWebSource: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     private func scrapeTimelineFromDOM(expectedTabLabel: String) async -> [Post] {
         let js = """
         (function(expectedLabel){
-          const selected = document.querySelector('[role="tab"][aria-selected="true"], [role="tablist"] [aria-selected="true"]');
+          const selected = document.querySelector('[role="tab"][aria-selected="true"], [role="tablist"] [aria-selected="true"], [role="tab"][data-selected], [role="tab"][aria-current="page"], [role="tablist"] [data-active="true"]');
           if (selected) {
             const selText = (selected.innerText || '').trim().toLowerCase();
             if (selText && !selText.includes(expectedLabel)) {

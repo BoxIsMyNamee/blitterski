@@ -414,6 +414,27 @@ final class FeedStore: ObservableObject {
         UserDefaults.standard.set(Array(hiddenPostIDs), forKey: "feed.hiddenPostIDs")
     }
 
+    private static var seenXPostOrder: [String] = UserDefaults.standard.stringArray(forKey: "feed.seenXPostIDs") ?? []
+    private static var seenXPostIDs: Set<String> = Set(seenXPostOrder)
+
+    private static func recordSeenXPosts(_ posts: [Post]) {
+        var changed = false
+        for p in posts where p.network == .x {
+            if seenXPostIDs.insert(p.id).inserted {
+                seenXPostOrder.append(p.id)
+                changed = true
+            }
+        }
+        guard changed else { return }
+        if seenXPostOrder.count > 600 {
+            let overflow = seenXPostOrder.count - 500
+            let evicted = seenXPostOrder.prefix(overflow)
+            seenXPostOrder.removeFirst(overflow)
+            for id in evicted { seenXPostIDs.remove(id) }
+        }
+        UserDefaults.standard.set(seenXPostOrder, forKey: "feed.seenXPostIDs")
+    }
+
     /// Duplicate ids (a post reposted twice, overlapping pages) make SwiftUI lists misbehave.
     /// Also filters out posts the user hid via "Show less like this" or matching cross-network muted words.
     private static func unique(_ posts: [Post]) -> [Post] {
@@ -507,7 +528,17 @@ final class FeedStore: ObservableObject {
         switch feed.kind {
         case .xForYou:
             guard xConnected else { throw XError.notLoggedIn }
-            return (try await x.fetch(.forYou, loadMore: more), nil)
+            let raw = try await x.fetch(.forYou, loadMore: more)
+            let posts: [Post]
+            if !more {
+                let unseen = raw.filter { !Self.seenXPostIDs.contains($0.id) }
+                let seen = raw.filter { Self.seenXPostIDs.contains($0.id) }
+                posts = unseen + seen
+            } else {
+                posts = raw
+            }
+            Self.recordSeenXPosts(posts)
+            return (posts, nil)
         case .xFollowing:
             guard xConnected else { throw XError.notLoggedIn }
             return (try await x.fetch(.following, loadMore: more), nil)
@@ -558,12 +589,7 @@ final class FeedStore: ObservableObject {
             var xlists: [[Post]] = []
             if needXFetch {
                 for op in xOps {
-                    var (p, e) = await fetchOptionalX(op, more: more)
-                    if p.isEmpty && more && xConnected {
-                        // If X's hidden scroll returned nothing, do a fresh reload so tweets don't disappear.
-                        let retry = await fetchOptionalX(op, more: false)
-                        if !retry.0.isEmpty { p = retry.0; e = nil }
-                    }
+                    let (p, e) = await fetchOptionalX(op, more: more)
                     xlists.append(p)
                     if let e {
                         errors.append(e)
@@ -590,7 +616,17 @@ final class FeedStore: ObservableObject {
             let longest = xlists.map(\.count).max() ?? 0
             for i in 0..<longest { for l in xlists where i < l.count { xs.append(l[i]) } }
 
-            let freshX = Self.unique(xs).filter { !knownIDs.contains($0.id) && !$0.isReply && $0.likeCount >= minLikes }
+            let rawFreshX = Self.unique(xs).filter { !knownIDs.contains($0.id) && !$0.isReply && $0.likeCount >= minLikes }
+            // On refresh, prioritize unseen tweets since X's hidden webview doesn't send scroll/seen telemetry.
+            let freshX: [Post]
+            if !more {
+                let unseen = rawFreshX.filter { !Self.seenXPostIDs.contains($0.id) }
+                let seen = rawFreshX.filter { Self.seenXPostIDs.contains($0.id) }
+                freshX = unseen.count >= 4 ? unseen : (unseen + seen)
+            } else {
+                freshX = rawFreshX
+            }
+            Self.recordSeenXPosts(freshX)
             var freshB = Self.unique(blist).filter { !knownIDs.contains($0.id) && !$0.isReply && $0.likeCount >= minLikes }
             freshB.shuffle()
 
