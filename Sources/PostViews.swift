@@ -73,10 +73,10 @@ struct PostRow: View {
                     if let poll = post.poll {
                         PollCard(poll: poll).padding(.top, 2)
                     }
-                    if !post.images.isEmpty {
-                        ImageGrid(urls: post.images, ratio: post.imageRatio).padding(.top, 2)
+                    if !post.images.isEmpty || !post.videos.isEmpty {
+                        PostMediaSection(images: post.images, videos: post.videos, imageRatio: post.imageRatio)
+                            .padding(.top, 2)
                     }
-                    ForEach(post.videos) { InlineVideo(video: $0).padding(.top, 2) }
                     if let q = post.quote { QuoteCard(quote: q).padding(.top, 2) }
                     if post.images.isEmpty && post.videos.isEmpty && post.quote == nil && post.poll == nil {
                         PostLinkPreview(post: post).padding(.top, 2)
@@ -619,6 +619,181 @@ struct RichText: View {
     }
 }
 
+/// Unified media renderer for posts and quote cards:
+/// - Images only -> `ImageGrid`
+/// - Single video only -> `InlineVideo`
+/// - Multiple videos or mixed images + videos -> swipeable horizontal `MediaCarousel` (iOS & Mac).
+struct PostMediaSection: View {
+    let images: [URL]
+    let videos: [PostVideo]
+    var imageRatio: CGFloat? = nil
+    var compact: Bool = false
+
+    var body: some View {
+        if videos.isEmpty && !images.isEmpty {
+            ImageGrid(urls: images, ratio: imageRatio)
+        } else if images.isEmpty && videos.count == 1 {
+            InlineVideo(video: videos[0])
+        } else if !images.isEmpty || !videos.isEmpty {
+            MediaCarousel(images: images, videos: videos, compact: compact)
+        }
+    }
+}
+
+private enum MediaCarouselItem: Identifiable {
+    case image(url: URL, imageIndex: Int)
+    case video(PostVideo)
+
+    var id: String {
+        switch self {
+        case .image(let url, let idx): return "img:\(idx):\(url.absoluteString)"
+        case .video(let v): return "vid:\(v.url.absoluteString)"
+        }
+    }
+}
+
+/// Horizontal swipeable media row for posts with multiple videos or mixed photos + videos.
+private struct MediaCarousel: View {
+    let images: [URL]
+    let videos: [PostVideo]
+    let compact: Bool
+    @State private var currentIndex: Int = 0
+    @State private var visibleIndices: Set<Int> = []
+
+    private var items: [MediaCarouselItem] {
+        var out: [MediaCarouselItem] = []
+        for (i, u) in images.enumerated() {
+            out.append(.image(url: u, imageIndex: i))
+        }
+        for v in videos {
+            out.append(.video(v))
+        }
+        return out
+    }
+
+    private var cardWidth: CGFloat {
+        #if targetEnvironment(macCatalyst)
+        return compact ? 300 : 360
+        #else
+        return compact ? 245 : 275
+        #endif
+    }
+
+    private var cardHeight: CGFloat {
+        #if targetEnvironment(macCatalyst)
+        return compact ? 210 : 280
+        #else
+        return compact ? 205 : 240
+        #endif
+    }
+
+    var body: some View {
+        let list = items
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 8) {
+                    ForEach(Array(list.enumerated()), id: \.element.id) { idx, item in
+                        card(for: item, index: idx, total: list.count)
+                            .id(idx)
+                            .onAppear {
+                                visibleIndices.insert(idx)
+                                currentIndex = visibleIndices.min() ?? idx
+                            }
+                            .onDisappear {
+                                visibleIndices.remove(idx)
+                                if let first = visibleIndices.min() { currentIndex = first }
+                            }
+                    }
+                }
+            }
+            #if targetEnvironment(macCatalyst)
+            .overlay(alignment: .leading) {
+                if list.count > 1 && currentIndex > 0 {
+                    navArrow(systemName: "chevron.left") {
+                        let target = max(0, currentIndex - 1)
+                        currentIndex = target
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            proxy.scrollTo(target, anchor: .leading)
+                        }
+                    }
+                    .padding(.leading, 6)
+                }
+            }
+            .overlay(alignment: .trailing) {
+                if list.count > 1 && currentIndex < list.count - 1 {
+                    navArrow(systemName: "chevron.right") {
+                        let target = min(list.count - 1, currentIndex + 1)
+                        currentIndex = target
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            proxy.scrollTo(target, anchor: .leading)
+                        }
+                    }
+                    .padding(.trailing, 6)
+                }
+            }
+            #endif
+        }
+    }
+
+    @ViewBuilder
+    private func card(for item: MediaCarouselItem, index: Int, total: Int) -> some View {
+        Group {
+            switch item {
+            case .image(let url, let imageIndex):
+                Color.clear
+                    .frame(width: cardWidth, height: cardHeight)
+                    .overlay(CachedImage(url: url, fill: true))
+                    .clipped()
+                    .overlay {
+                        GeometryReader { geo in
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    MediaPresenter.shared.openGallery(
+                                        urls: images,
+                                        index: imageIndex,
+                                        sourceFrame: geo.frame(in: .global),
+                                        cornerRadius: 12
+                                    )
+                                }
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            case .video(let video):
+                InlineVideo(video: video, fixedHeight: cardHeight)
+                    .frame(width: cardWidth, height: cardHeight)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if total > 1 {
+                Text("\(index + 1) / \(total)")
+                    .font(.caption2.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.black.opacity(0.62), in: Capsule())
+                    .padding(8)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    #if targetEnvironment(macCatalyst)
+    private func navArrow(systemName: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 28, height: 28)
+                .background(Color.black.opacity(0.65), in: Circle())
+        }
+        .buttonStyle(.plain)
+    }
+    #endif
+}
+
 struct QuoteCard: View {
     let quote: QuotedPost
     @Environment(\.openPost) private var openPost
@@ -637,11 +812,8 @@ struct QuoteCard: View {
                 }
                 .buttonStyle(.plain)
             }
-            if !quote.images.isEmpty {
-                ImageGrid(urls: quote.images)
-            }
-            ForEach(quote.videos) { v in
-                InlineVideo(video: v)
+            if !quote.images.isEmpty || !quote.videos.isEmpty {
+                PostMediaSection(images: quote.images, videos: quote.videos, compact: true)
             }
         }
         .padding(10)

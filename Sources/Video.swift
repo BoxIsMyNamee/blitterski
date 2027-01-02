@@ -990,6 +990,7 @@ extension EnvironmentValues {
 /// unmutes just that video inline, and a second tap expands seamlessly into theater mode.
 struct InlineVideo: View {
     let video: PostVideo
+    var fixedHeight: CGFloat? = nil
     @State private var token = UUID()
     @State private var onScreen = false
     @State private var tappedLocalPlay = false
@@ -1015,13 +1016,24 @@ struct InlineVideo: View {
         return min(max(raw, 0.42), 2.2)
     }
 
+    @ViewBuilder
+    private var sizedSurface: some View {
+        if let fixedHeight {
+            Color.black
+                .frame(maxWidth: .infinity)
+                .frame(height: fixedHeight)
+        } else {
+            Color.black
+                .frame(maxWidth: .infinity)
+                .aspectRatio(displayRatio, contentMode: .fit)
+                #if targetEnvironment(macCatalyst)
+                .frame(maxHeight: 540)
+                #endif
+        }
+    }
+
     var body: some View {
-        Color.black
-            .frame(maxWidth: .infinity)
-            .aspectRatio(displayRatio, contentMode: .fit)
-            #if targetEnvironment(macCatalyst)
-            .frame(maxHeight: 540)
-            #endif
+        sizedSurface
             .background(
                 InlineVisibilityProbe(
                     token: token,

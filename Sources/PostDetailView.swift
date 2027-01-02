@@ -64,8 +64,9 @@ struct PostDetailView: View {
                             PostTranslationView(post: post, showWhenForeignOnly: true)
                         }
                         if let poll = post.poll { PollCard(poll: poll) }
-                        if !post.images.isEmpty { ImageGrid(urls: post.images, ratio: post.imageRatio) }
-                        ForEach(post.videos) { InlineVideo(video: $0) }
+                        if !post.images.isEmpty || !post.videos.isEmpty {
+                            PostMediaSection(images: post.images, videos: post.videos, imageRatio: post.imageRatio)
+                        }
                         if let q = post.quote { QuoteCard(quote: q) }
                         if post.images.isEmpty && post.videos.isEmpty && post.quote == nil && post.poll == nil {
                             PostLinkPreview(post: post)

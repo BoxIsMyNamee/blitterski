@@ -685,8 +685,8 @@ private struct ProfileVideoCard: View {
                     .onTapGesture(perform: onOpen)
             }
 
-            ForEach(post.videos) { video in
-                InlineVideo(video: video)
+            if !post.videos.isEmpty {
+                PostMediaSection(images: [], videos: post.videos)
             }
 
             PostActions(post: post, onReply: onReply)
