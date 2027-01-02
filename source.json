@@ -7,22 +7,22 @@
       "name": "Blitterski",
       "bundleIdentifier": "com.boxismynamee.twitterclient",
       "developerName": "BoxIsMyNamee",
-      "version": "1.0.105",
-      "versionDate": "2026-12-28T09:00:08Z",
+      "version": "1.0.106",
+      "versionDate": "2027-01-02T08:00:31Z",
       "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
       "localizedDescription": "Personal Twitter & Bluesky timeline client.",
       "iconURL": "https://raw.githubusercontent.com/BoxIsMyNamee/blitterski/main/Resources/Assets.xcassets/AppIcon.appiconset/icon.png",
-      "size": 2572995,
+      "size": 2588038,
       "subtitle": "Twitter & Bluesky client",
-      "versionDescription": "Fix Twitter profile dates/counts for Popular tab and fit ProfileView tab bar cleanly",
+      "versionDescription": "Render multi-video and mixed media posts as a swipeable horizontal carousel on iOS and Mac",
       "versions": [
         {
-          "version": "1.0.105",
-          "buildVersion": "105",
-          "date": "2026-12-28T09:00:08Z",
-          "localizedDescription": "Fix Twitter profile dates/counts for Popular tab and fit ProfileView tab bar cleanly",
+          "version": "1.0.106",
+          "buildVersion": "106",
+          "date": "2027-01-02T08:00:31Z",
+          "localizedDescription": "Render multi-video and mixed media posts as a swipeable horizontal carousel on iOS and Mac",
           "downloadURL": "https://github.com/BoxIsMyNamee/blitterski/releases/latest/download/Twitter.ipa",
-          "size": 2572995,
+          "size": 2588038,
           "minOSVersion": "16.0"
         }
       ]
